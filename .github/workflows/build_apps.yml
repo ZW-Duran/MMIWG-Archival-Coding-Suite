@@ -81,6 +81,8 @@ jobs:
               --add-data "core;core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.schema_coder \
+              --hidden-import yaml \
               --hidden-import google.genai \
               --hidden-import google.genai.types \
               -y
@@ -175,6 +177,8 @@ jobs:
               --add-data "core:core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.schema_coder \
+              --hidden-import yaml \
               --hidden-import google.genai \
               --hidden-import google.genai.types \
               -y
@@ -269,6 +273,8 @@ jobs:
               --add-data "core:core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.schema_coder \
+              --hidden-import yaml \
               --hidden-import google.genai \
               --hidden-import google.genai.types \
               -y

@@ -143,10 +143,26 @@ The matching engine looks for files using the **three-digit zero-padded row pref
      * `Part 3` — Experts & Community Voices
      * `Part 4` — Victims & Suspects Demographics
    * **Custom Prompt (Optional)**: Click **Load Custom Prompt (.txt)** to override the built-in codebook instructions with your own `.txt` prompt file (click **Use Built-in Part Prompt** to restore). The selected **Coding Part** still determines which CSV columns are checked and backfilled.
+   * **Custom Coding Schema (`.json` / `.yaml`, Optional)**: Click **Load Coding Schema (.json / .yaml)** to load a reusable config file that binds your own `prompt.txt` and maps JSON output keys directly to any CSV column letters (e.g., `P`, `Q`, `AK`). Click **Use Built-in Part 1–4** to switch back.
    * **Model**: Leave the recommended default (`gemma-4-31b-it` or `gemini-3.5-flash-lite`).
    * **Start Row**: Leave as `0` to process all remaining un-coded rows.
 4. **API Keys**: Paste Gemini API Key 1 (and optionally Key 2).
 5. Click **Start Batch Analysis**. *(Tip: Use the moon/sun icon in the top-right corner of any desktop app to switch between Light and Dark mode.)*
+
+#### Auto-Generate a `.json` / `.yaml` Schema with AI (No Manual Coding Needed)
+If you want to use your own spreadsheet columns without writing JSON or YAML by hand, paste the following prompt into ChatGPT, Gemini, or Claude along with your `prompt.txt` and column letters (full API spec in [BATCH_SCHEMA.md](./BATCH_SCHEMA.md)):
+
+```text
+Generate a valid JSON schema file for MMIWG BatchCoder based on my prompt and spreadsheet columns below.
+Rules:
+- Top-level fields: "name", "model" (default "gemma-4-31b-it"), "presence_column" (default "E", or null if not needed), "skip_if_filled_column" (first target column letter), "prompt_file" (e.g. "./my_prompt.txt"), and "mappings".
+- "mappings" must map each exact JSON key from my prompt (use dot-notation like "suspect_info.perpetrators_count" for nested keys) to {"column": "<LETTER>", "type": "int|str|float|bool", "default": <0 or "">}.
+- Output ONLY valid JSON.
+
+My prompt.txt file path: ./my_prompt.txt
+My JSON keys and target Google Sheet columns:
+[Paste your prompt's JSON output example and list which column letter each variable should fill, e.g., mmiwg_mentioned -> P, ...]
+```
 
 ![Batch Coder interface showing input/output CSV selectors, Part dropdown, dual API key inputs, and live coding log](./batch_coder_ui.png)
 

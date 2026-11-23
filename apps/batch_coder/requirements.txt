@@ -1,5 +1,6 @@
 flet>=1.0.0
 pymupdf>=1.25.0
 google-genai>=1.0.0
+pyyaml>=6.0.0
 pyinstaller>=6.10.0
 Pillow>=11.0.0

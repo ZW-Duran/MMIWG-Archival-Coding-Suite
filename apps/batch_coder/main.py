@@ -24,6 +24,7 @@ from google.genai import types
 
 from core.pdf_utils import clean_path, read_source_file_content
 from core.prompts import BATCH_PROMPTS as PROMPTS, PART_DESCRIPTIONS
+from core.schema_coder import apply_schema_to_row, load_coding_schema
 
 
 def locate_source_file_by_row_index(row_idx: int, directory: str) -> str:
@@ -125,7 +126,7 @@ def analyze_text_with_gemini(
 
 
 def process_single_row(task):
-    idx, row, part, model_name, ocred_dir, key1, key2, stop_event, custom_prompt = task
+    idx, row, part, model_name, ocred_dir, key1, key2, stop_event, custom_prompt, custom_schema = task
     if stop_event.is_set():
         return idx, row, False, f"⏹️ Row [{idx}]: Cancelled by user."
 
@@ -143,12 +144,21 @@ def process_single_row(task):
     if not full_text.strip():
         return idx, row, False, f"⚠️ Row [{idx}] Empty text in [{ext_name}], skipped."
 
-    system_instruction = custom_prompt if custom_prompt else PROMPTS[part]
+    if custom_prompt:
+        system_instruction = custom_prompt
+    elif custom_schema and custom_schema.get("prompt"):
+        system_instruction = custom_schema["prompt"]
+    else:
+        system_instruction = PROMPTS[part]
     analysis = analyze_text_with_gemini(full_text, idx, system_instruction, model_name, key1, key2)
     if not analysis:
         return idx, row, False, f"⚠️ Row [{idx}] AI analysis failed or returned non-JSON format."
 
     try:
+        if custom_schema is not None:
+            apply_schema_to_row(row, analysis, custom_schema)
+            return idx, row, True, f"✅ Row [{idx}] [{ext_name}]: Analysis complete (schema: {custom_schema['name']})."
+
         analysis_lower = {k.lower(): v for k, v in analysis.items()}
 
         def safe_get_val(key_name, default=0):
@@ -254,6 +264,7 @@ def main(page: ft.Page):
         "log_lock": threading.Lock(),
         "custom_prompt": None,
         "custom_prompt_name": None,
+        "custom_schema": None,
     }
 
     # --- Section 1: File & Directory Paths ---
@@ -399,6 +410,69 @@ def main(page: ft.Page):
         on_click=on_load_prompt,
     )
 
+    schema_picker = ft.FilePicker()
+    schema_status_text = ft.Text(
+        "Column Mapping: Built-in Part 1–4 CSV Layout",
+        size=12,
+        color=ft.Colors.ON_SURFACE_VARIANT,
+    )
+
+    def on_clear_schema(e):
+        state["custom_schema"] = None
+        schema_status_text.value = "Column Mapping: Built-in Part 1–4 CSV Layout"
+        schema_status_text.color = ft.Colors.ON_SURFACE_VARIANT
+        clear_schema_btn.visible = False
+        task_dropdown.disabled = False
+        page.update()
+
+    clear_schema_btn = ft.TextButton(
+        content="Use Built-in Part 1–4",
+        icon=ft.Icons.RESTORE,
+        visible=False,
+        on_click=on_clear_schema,
+    )
+
+    async def on_load_schema(e):
+        files = await schema_picker.pick_files(
+            dialog_title="Select Batch Coding Schema (.json / .yaml / .yml)",
+            allow_multiple=False,
+            allowed_extensions=["json", "yaml", "yml"],
+        )
+        if files and files[0].path:
+            picked = files[0].path
+            try:
+                schema = load_coding_schema(picked)
+            except Exception as ex:
+                status_text.value = f"❌ Invalid schema file: {ex}"
+                status_text.color = ft.Colors.RED_700
+                page.update()
+                return
+
+            state["custom_schema"] = schema
+            cols_count = len(schema["mappings"])
+            prompt_note = schema["prompt_source"] or "use external .txt"
+            schema_status_text.value = (
+                f"Schema: {schema['name']} ({cols_count} col(s) mapped | prompt: {prompt_note})"
+            )
+            schema_status_text.color = ft.Colors.BLUE_700
+            clear_schema_btn.visible = True
+            task_dropdown.disabled = True
+
+            if schema.get("model"):
+                m_val = schema["model"]
+                existing = [opt.key for opt in model_dropdown.options]
+                if m_val not in existing:
+                    model_dropdown.options.append(ft.dropdown.Option(m_val))
+                model_dropdown.value = m_val
+
+            page.update()
+
+    load_schema_btn = ft.OutlinedButton(
+        content="Load Coding Schema (.json / .yaml)",
+        icon=ft.Icons.DATA_OBJECT,
+        on_click=on_load_schema,
+    )
+
     def on_part_changed(e):
         part = task_dropdown.value
         allowed = MODEL_OPTIONS_PER_PART.get(part, [])
@@ -458,11 +532,13 @@ def main(page: ft.Page):
         browse_csv_btn.disabled = is_running
         browse_out_csv_btn.disabled = is_running
         browse_dir_btn.disabled = is_running
-        task_dropdown.disabled = is_running
+        task_dropdown.disabled = is_running or (state["custom_schema"] is not None)
         model_dropdown.disabled = is_running
         start_row_input.disabled = is_running
         load_prompt_btn.disabled = is_running
         clear_prompt_btn.disabled = is_running
+        load_schema_btn.disabled = is_running
+        clear_schema_btn.disabled = is_running
         key1_input.disabled = is_running
         key2_input.disabled = is_running
         progress_bar.visible = is_running
@@ -507,6 +583,18 @@ def main(page: ft.Page):
             page.update()
             return
 
+        custom_prompt_val = state["custom_prompt"]
+        custom_prompt_name = state["custom_prompt_name"]
+        custom_schema_val = state["custom_schema"]
+
+        if custom_schema_val and not (custom_prompt_val or custom_schema_val.get("prompt")):
+            status_text.value = (
+                "❌ Error: Loaded schema has no 'prompt' or 'prompt_file'. Load a custom .txt prompt too."
+            )
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+
         with state["log_lock"]:
             log_list.controls.clear()
         progress_bar.value = 0
@@ -516,13 +604,19 @@ def main(page: ft.Page):
         status_text.color = ft.Colors.BLUE_700
         page.update()
 
-        custom_prompt_val = state["custom_prompt"]
-        custom_prompt_name = state["custom_prompt_name"]
-
         def worker():
             try:
-                prompt_label = f"Custom ({custom_prompt_name})" if custom_prompt_val else f"Built-in {part}"
-                append_log(f"🚀 Initializing Batch Process for [{part}] using [{model_name}] ({prompt_label})...")
+                if custom_schema_val:
+                    mode_label = f"Schema: {custom_schema_val['name']}"
+                    prompt_label = (
+                        f"Custom ({custom_prompt_name})"
+                        if custom_prompt_val
+                        else f"Schema ({custom_schema_val['prompt_source']})"
+                    )
+                else:
+                    mode_label = part
+                    prompt_label = f"Custom ({custom_prompt_name})" if custom_prompt_val else f"Built-in {part}"
+                append_log(f"🚀 Initializing Batch Process [{mode_label}] using [{model_name}] ({prompt_label})...")
                 append_log(f"📖 CSV Input: {csv_p}")
                 append_log(f"💾 CSV Output: {out_csv_p}")
                 append_log(f"📂 Source Folder: {ocred_dir_p} (TXT Preferred over PDF, All Depths)")
@@ -541,19 +635,30 @@ def main(page: ft.Page):
                     if idx < start_r_val or idx == 1 or len(row) < 4:
                         continue
 
-                    e_col_val = row[4].strip() if len(row) > 4 else ""
+                    if custom_schema_val is not None:
+                        pres_idx = custom_schema_val["presence_idx"]
+                        skip_idx = custom_schema_val["skip_check_idx"]
+                        pres_ok = True if pres_idx is None else (len(row) > pres_idx and bool(row[pres_idx].strip()))
+                        not_coded = True if skip_idx is None else (
+                            len(row) <= skip_idx or row[skip_idx].strip() == ""
+                        )
+                        should_run = pres_ok and not_coded
+                    else:
+                        e_col_val = row[4].strip() if len(row) > 4 else ""
 
-                    check_val = ""
-                    if part == "Part 1":
-                        check_val = row[15].strip() if len(row) > 15 else ""
-                    elif part == "Part 2":
-                        check_val = row[29].strip() if len(row) > 29 else ""
-                    elif part == "Part 3":
-                        check_val = row[34].strip() if len(row) > 34 else ""
-                    elif part == "Part 4":
-                        check_val = row[40].strip() if len(row) > 40 else ""
+                        check_val = ""
+                        if part == "Part 1":
+                            check_val = row[15].strip() if len(row) > 15 else ""
+                        elif part == "Part 2":
+                            check_val = row[29].strip() if len(row) > 29 else ""
+                        elif part == "Part 3":
+                            check_val = row[34].strip() if len(row) > 34 else ""
+                        elif part == "Part 4":
+                            check_val = row[40].strip() if len(row) > 40 else ""
 
-                    if e_col_val and check_val == "":
+                        should_run = bool(e_col_val) and check_val == ""
+
+                    if should_run:
                         todo_tasks.append(
                             (
                                 idx,
@@ -565,6 +670,7 @@ def main(page: ft.Page):
                                 key2,
                                 state["stop_event"],
                                 custom_prompt_val,
+                                custom_schema_val,
                             )
                         )
 
@@ -701,6 +807,12 @@ def main(page: ft.Page):
                         ),
                         ft.Row(
                             [load_prompt_btn, clear_prompt_btn, prompt_status_text],
+                            spacing=12,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        ft.Row(
+                            [load_schema_btn, clear_schema_btn, schema_status_text],
                             spacing=12,
                             wrap=True,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
