@@ -16,9 +16,14 @@ import re
 import threading
 import pymupdf as fitz  # PyMuPDF
 import flet as ft
-from google import genai
-from google.genai import types
 
+from core.llm_client import (
+    BACKEND_CLOUD,
+    BACKEND_LOCAL,
+    DEFAULT_LOCAL_URL,
+    fetch_local_models,
+    generate_coding_response,
+)
 from core.pdf_utils import read_source_file_content
 from core.prompts import BATCH_PROMPTS, PART_DESCRIPTIONS, WEB_PROMPTS
 
@@ -106,12 +111,23 @@ def extract_evidence_rows(parsed_json: dict, source_text: str) -> list:
     return rows
 
 
-def run_single_document_analysis(text, selected_prompt, model_name, api_key_1, api_key_2):
-    """Execute single-document Gemini coding with optional dual-key round-robin."""
+def run_single_document_analysis(
+    text,
+    selected_prompt,
+    model_name,
+    api_key_1,
+    api_key_2,
+    backend=BACKEND_CLOUD,
+    local_url=DEFAULT_LOCAL_URL,
+):
+    """Execute single-document coding via Gemini Cloud API or Local LLM."""
     global key_toggle_counter
     prompt = f"{selected_prompt}\n\nArticle Text:\n{text}"
 
-    if not api_key_2 or not api_key_2.strip():
+    if backend == BACKEND_LOCAL:
+        current_api_key = ""
+        key_label = f"Local LLM ({model_name})"
+    elif not api_key_2 or not api_key_2.strip():
         current_api_key = api_key_1.strip()
         key_label = "Key 1 (Single)"
     else:
@@ -124,13 +140,14 @@ def run_single_document_analysis(text, selected_prompt, model_name, api_key_1, a
         key_toggle_counter += 1
 
     try:
-        with genai.Client(api_key=current_api_key) as client:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(temperature=0.0),
-            )
-        return response.text, key_label, None
+        res_text = generate_coding_response(
+            prompt=prompt,
+            model_name=model_name,
+            backend=backend,
+            api_key=current_api_key,
+            local_base_url=local_url,
+        )
+        return res_text, key_label, None
     except Exception as e:
         return None, key_label, str(e)
 
@@ -149,6 +166,13 @@ def main(page: ft.Page):
     }
 
     # --- UI Controls ---
+    backend_dropdown = ft.Dropdown(
+        label="LLM Backend:",
+        options=[ft.dropdown.Option(BACKEND_CLOUD), ft.dropdown.Option(BACKEND_LOCAL)],
+        value=BACKEND_CLOUD,
+        width=260,
+    )
+
     task_dropdown = ft.Dropdown(
         label="Select Coding Part:",
         options=[ft.dropdown.Option(key=k, text=PART_DESCRIPTIONS.get(k, k)) for k in BATCH_PROMPTS.keys()],
@@ -182,6 +206,59 @@ def main(page: ft.Page):
         can_reveal_password=True,
         hint_text="Optional: Alternate requests to bypass quota limits",
         width=380,
+    )
+
+    local_url_input = ft.TextField(
+        label="Local Server URL (Ollama / llama.cpp):",
+        value=DEFAULT_LOCAL_URL,
+        hint_text="e.g. http://localhost:11434 or http://localhost:8080",
+        width=300,
+    )
+    local_model_input = ft.TextField(
+        label="Local Model Name:",
+        value="llama3.1:8b",
+        hint_text="e.g. llama3.1:8b, qwen2.5:14b",
+        width=240,
+    )
+    local_detected_dropdown = ft.Dropdown(
+        label="Detected Local Models:",
+        options=[],
+        width=220,
+        visible=False,
+    )
+
+    def on_local_detected_select(e):
+        if local_detected_dropdown.value:
+            local_model_input.value = local_detected_dropdown.value
+            page.update()
+
+    local_detected_dropdown.on_select = on_local_detected_select
+
+    def on_detect_local_models(e):
+        url = (local_url_input.value or DEFAULT_LOCAL_URL).strip()
+        try:
+            models = fetch_local_models(url)
+            if models:
+                local_detected_dropdown.options = [ft.dropdown.Option(m) for m in models]
+                local_detected_dropdown.value = models[0]
+                local_detected_dropdown.visible = True
+                local_model_input.value = models[0]
+                status_text.value = f"Detected {len(models)} local model(s) at {url}."
+                status_text.color = ft.Colors.GREEN_700
+            else:
+                local_detected_dropdown.visible = False
+                status_text.value = f"Connected to {url}, but no models were returned."
+                status_text.color = ft.Colors.ORANGE_700
+        except Exception as ex:
+            local_detected_dropdown.visible = False
+            status_text.value = str(ex)
+            status_text.color = ft.Colors.RED_700
+        page.update()
+
+    detect_local_btn = ft.OutlinedButton(
+        content="Detect Models",
+        icon=ft.Icons.REFRESH,
+        on_click=on_detect_local_models,
     )
 
     article_text_input = ft.TextField(
@@ -424,13 +501,25 @@ def main(page: ft.Page):
         key2 = api_key_2_input.value or ""
         text = article_text_input.value or ""
         part = task_dropdown.value
-        selected_model = model_dropdown.value
+        backend = backend_dropdown.value or BACKEND_CLOUD
+        local_url = (local_url_input.value or DEFAULT_LOCAL_URL).strip()
+        selected_model = (
+            (local_model_input.value or "").strip()
+            if backend == BACKEND_LOCAL
+            else model_dropdown.value
+        )
         include_evidence = bool(evidence_checkbox.value)
         custom_prompt = state["custom_prompt"]
         custom_prompt_name = state["custom_prompt_name"]
 
-        if not key1.strip():
+        if backend == BACKEND_CLOUD and not key1.strip():
             status_text.value = "Error: Please provide API Key 1 in the configuration panel."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+
+        if backend == BACKEND_LOCAL and not selected_model:
+            status_text.value = "Error: Please enter or detect a Local Model Name."
             status_text.color = ft.Colors.RED_700
             page.update()
             return
@@ -456,7 +545,13 @@ def main(page: ft.Page):
         def worker():
             try:
                 raw_res, channel, err = run_single_document_analysis(
-                    text, active_prompt, selected_model, key1, key2
+                    text,
+                    active_prompt,
+                    selected_model,
+                    key1,
+                    key2,
+                    backend=backend,
+                    local_url=local_url,
                 )
                 if err:
                     status_text.value = f"API Error via [{channel}]: {err}"
@@ -485,7 +580,7 @@ def main(page: ft.Page):
     )
 
     config_row = ft.Row(
-        [task_dropdown, model_dropdown, btn_pick_pdf, evidence_checkbox],
+        [backend_dropdown, task_dropdown, model_dropdown, btn_pick_pdf, evidence_checkbox],
         alignment=ft.MainAxisAlignment.START,
         spacing=12,
         wrap=True,
@@ -503,7 +598,25 @@ def main(page: ft.Page):
         alignment=ft.MainAxisAlignment.START,
         spacing=12,
         wrap=True,
+        visible=True,
     )
+    local_row = ft.Row(
+        [local_url_input, local_model_input, detect_local_btn, local_detected_dropdown],
+        alignment=ft.MainAxisAlignment.START,
+        spacing=12,
+        wrap=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        visible=False,
+    )
+
+    def on_backend_changed(e):
+        is_local = backend_dropdown.value == BACKEND_LOCAL
+        keys_row.visible = not is_local
+        local_row.visible = is_local
+        model_dropdown.visible = not is_local
+        page.update()
+
+    backend_dropdown.on_select = on_backend_changed
     action_row = ft.Row(
         [btn_run, progress_ring, status_text],
         alignment=ft.MainAxisAlignment.START,
@@ -548,6 +661,7 @@ def main(page: ft.Page):
                         config_row,
                         prompt_row,
                         keys_row,
+                        local_row,
                     ],
                     spacing=10,
                 ),

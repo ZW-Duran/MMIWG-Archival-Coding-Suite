@@ -19,9 +19,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pymupdf as fitz  # PyMuPDF
 import flet as ft
-from google import genai
-from google.genai import types
 
+from core.llm_client import (
+    BACKEND_CLOUD,
+    BACKEND_LOCAL,
+    DEFAULT_LOCAL_URL,
+    fetch_local_models,
+    generate_coding_response,
+)
 from core.pdf_utils import clean_path, read_source_file_content
 from core.prompts import BATCH_PROMPTS as PROMPTS, PART_DESCRIPTIONS
 from core.schema_coder import apply_schema_to_row, load_coding_schema
@@ -66,31 +71,35 @@ DEFAULT_MODEL_PER_PART = {
 # ==============================================================================
 # 3. AI Analysis & Row Coding Logic
 # ==============================================================================
-def analyze_text_with_gemini(
+def analyze_text_with_llm(
     text: str,
     row_idx: int,
     system_instruction: str,
     model_name: str,
     api_key_1: str,
     api_key_2: str,
+    backend: str = BACKEND_CLOUD,
+    local_url: str = DEFAULT_LOCAL_URL,
 ) -> dict:
     prompt = f"{system_instruction}\n\nArticle Text:\n{text}"
 
-    if not api_key_2 or not api_key_2.strip():
-        current_api_key = api_key_1.strip()
+    if backend == BACKEND_CLOUD:
+        if not api_key_2 or not api_key_2.strip():
+            current_api_key = api_key_1.strip()
+        else:
+            current_api_key = api_key_1.strip() if row_idx % 2 != 0 else api_key_2.strip()
     else:
-        current_api_key = api_key_1.strip() if row_idx % 2 != 0 else api_key_2.strip()
+        current_api_key = ""
 
     raw_response = ""
     try:
-        with genai.Client(api_key=current_api_key) as client:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(temperature=0.0),
-            )
-
-        raw_response = response.text.strip() if response and response.text else ""
+        raw_response = generate_coding_response(
+            prompt=prompt,
+            model_name=model_name,
+            backend=backend,
+            api_key=current_api_key,
+            local_base_url=local_url,
+        )
         if not raw_response:
             return None
 
@@ -126,7 +135,7 @@ def analyze_text_with_gemini(
 
 
 def process_single_row(task):
-    idx, row, part, model_name, ocred_dir, key1, key2, stop_event, custom_prompt, custom_schema = task
+    idx, row, part, model_name, ocred_dir, key1, key2, stop_event, custom_prompt, custom_schema, backend, local_url = task
     if stop_event.is_set():
         return idx, row, False, f"⏹️ Row [{idx}]: Cancelled by user."
 
@@ -150,7 +159,16 @@ def process_single_row(task):
         system_instruction = custom_schema["prompt"]
     else:
         system_instruction = PROMPTS[part]
-    analysis = analyze_text_with_gemini(full_text, idx, system_instruction, model_name, key1, key2)
+    analysis = analyze_text_with_llm(
+        full_text,
+        idx,
+        system_instruction,
+        model_name,
+        key1,
+        key2,
+        backend=backend,
+        local_url=local_url,
+    )
     if not analysis:
         return idx, row, False, f"⚠️ Row [{idx}] AI analysis failed or returned non-JSON format."
 
@@ -482,6 +500,13 @@ def main(page: ft.Page):
 
     task_dropdown.on_select = on_part_changed
 
+    backend_dropdown = ft.Dropdown(
+        label="LLM Backend",
+        options=[ft.dropdown.Option(BACKEND_CLOUD), ft.dropdown.Option(BACKEND_LOCAL)],
+        value=BACKEND_CLOUD,
+        width=260,
+    )
+
     key1_input = ft.TextField(
         label="API Key 1 (Primary)",
         password=True,
@@ -498,6 +523,85 @@ def main(page: ft.Page):
         width=380,
         dense=True,
     )
+
+    local_url_input = ft.TextField(
+        label="Local Server URL (Ollama / llama.cpp)",
+        value=DEFAULT_LOCAL_URL,
+        hint_text="e.g. http://localhost:11434 or http://localhost:8080",
+        width=300,
+        dense=True,
+    )
+    local_model_input = ft.TextField(
+        label="Local Model Name",
+        value="llama3.1:8b",
+        hint_text="e.g. llama3.1:8b, qwen2.5:14b",
+        width=240,
+        dense=True,
+    )
+    local_detected_dropdown = ft.Dropdown(
+        label="Detected Local Models",
+        options=[],
+        width=220,
+        visible=False,
+    )
+
+    def on_local_detected_select(e):
+        if local_detected_dropdown.value:
+            local_model_input.value = local_detected_dropdown.value
+            page.update()
+
+    local_detected_dropdown.on_select = on_local_detected_select
+
+    def on_detect_local_models(e):
+        url = (local_url_input.value or DEFAULT_LOCAL_URL).strip()
+        try:
+            models = fetch_local_models(url)
+            if models:
+                local_detected_dropdown.options = [ft.dropdown.Option(m) for m in models]
+                local_detected_dropdown.value = models[0]
+                local_detected_dropdown.visible = True
+                local_model_input.value = models[0]
+                status_text.value = f"✅ Detected {len(models)} local model(s) at {url}."
+                status_text.color = ft.Colors.GREEN_700
+            else:
+                local_detected_dropdown.visible = False
+                status_text.value = f"⚠️ Connected to {url}, but no models were returned."
+                status_text.color = ft.Colors.ORANGE_700
+        except Exception as ex:
+            local_detected_dropdown.visible = False
+            status_text.value = f"❌ {ex}"
+            status_text.color = ft.Colors.RED_700
+        page.update()
+
+    detect_local_btn = ft.OutlinedButton(
+        content="Detect Models",
+        icon=ft.Icons.REFRESH,
+        on_click=on_detect_local_models,
+    )
+
+    keys_row = ft.Row(
+        [key1_input, key2_input],
+        spacing=14,
+        wrap=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        visible=True,
+    )
+    local_row = ft.Row(
+        [local_url_input, local_model_input, detect_local_btn, local_detected_dropdown],
+        spacing=12,
+        wrap=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        visible=False,
+    )
+
+    def on_backend_changed(e):
+        is_local = backend_dropdown.value == BACKEND_LOCAL
+        keys_row.visible = not is_local
+        local_row.visible = is_local
+        model_dropdown.visible = not is_local
+        page.update()
+
+    backend_dropdown.on_select = on_backend_changed
 
     # --- Section 3: Execution, Progress & Logs ---
     start_btn = ft.Button(
@@ -533,6 +637,7 @@ def main(page: ft.Page):
         browse_out_csv_btn.disabled = is_running
         browse_dir_btn.disabled = is_running
         task_dropdown.disabled = is_running or (state["custom_schema"] is not None)
+        backend_dropdown.disabled = is_running
         model_dropdown.disabled = is_running
         start_row_input.disabled = is_running
         load_prompt_btn.disabled = is_running
@@ -541,6 +646,10 @@ def main(page: ft.Page):
         clear_schema_btn.disabled = is_running
         key1_input.disabled = is_running
         key2_input.disabled = is_running
+        local_url_input.disabled = is_running
+        local_model_input.disabled = is_running
+        detect_local_btn.disabled = is_running
+        local_detected_dropdown.disabled = is_running
         progress_bar.visible = is_running
         page.update()
 
@@ -564,15 +673,27 @@ def main(page: ft.Page):
         key1 = (key1_input.value or "").strip()
         key2 = (key2_input.value or "").strip()
         part = task_dropdown.value
-        model_name = model_dropdown.value
+        backend = backend_dropdown.value or BACKEND_CLOUD
+        local_url = (local_url_input.value or DEFAULT_LOCAL_URL).strip()
+        model_name = (
+            (local_model_input.value or "").strip()
+            if backend == BACKEND_LOCAL
+            else model_dropdown.value
+        )
 
         try:
             start_r_val = max(1, int((start_row_input.value or "0").strip()))
         except Exception:
             start_r_val = 1
 
-        if not key1:
+        if backend == BACKEND_CLOUD and not key1:
             status_text.value = "❌ Error: Please input API Key 1 before starting."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+
+        if backend == BACKEND_LOCAL and not model_name:
+            status_text.value = "❌ Error: Please enter or detect a Local Model Name."
             status_text.color = ft.Colors.RED_700
             page.update()
             return
@@ -671,6 +792,8 @@ def main(page: ft.Page):
                                 state["stop_event"],
                                 custom_prompt_val,
                                 custom_schema_val,
+                                backend,
+                                local_url,
                             )
                         )
 
@@ -686,7 +809,8 @@ def main(page: ft.Page):
                 completed_count = 0
                 success_count = 0
 
-                with ThreadPoolExecutor(max_workers=2) as executor:
+                workers = 1 if backend == BACKEND_LOCAL else 2
+                with ThreadPoolExecutor(max_workers=workers) as executor:
                     results = executor.map(process_single_row, todo_tasks)
                     for idx, updated_row, is_ok, msg in results:
                         completed_count += 1
@@ -800,7 +924,7 @@ def main(page: ft.Page):
                     [
                         ft.Text("2. Coding & Model Configuration", size=15, weight=ft.FontWeight.BOLD),
                         ft.Row(
-                            [task_dropdown, model_dropdown, start_row_input],
+                            [backend_dropdown, task_dropdown, model_dropdown, start_row_input],
                             spacing=14,
                             wrap=True,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -817,12 +941,8 @@ def main(page: ft.Page):
                             wrap=True,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
-                        ft.Row(
-                            [key1_input, key2_input],
-                            spacing=14,
-                            wrap=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
+                        keys_row,
+                        local_row,
                     ],
                     spacing=10,
                 ),
