@@ -115,7 +115,7 @@ All applications share the canonical codebook and PDF/NER utilities in `core/`, 
 | :--- | :--- | :--- | :--- | :--- |
 | `apps/drive_downloader` | Flet (`1.0+`) | `main.py` | `DriveDownloader` | Streams public Google Drive links from CSV into zero-padded `001.pdf` files. |
 | `apps/ocr_desktop` | Flet (`1.0+`) | `main.py` | `OCRProcessor` | Hybrid OCR engine (`ocr_engine.py`): ships zero-dependency `RapidOCR` + `PyMuPDF` fallback for machines without Homebrew/winget, and auto-upgrades to `Ghostscript + OCRmyPDF` or `Tesseract` when installed (with one-click `brew`/`winget` installer). |
-| `apps/batch_coder` | Flet (`1.0+`) | `main.py` | `BatchCoder` | Multi-threaded coder (`Gemini Cloud API` + `Local LLM` via Ollama/`llama.cpp`) supporting built-in `BATCH_PROMPTS`, external `.txt` prompts, and reusable `.json`/`.yaml` column-mapping schemas ([schema spec](./docs/BATCH_SCHEMA.md)); supports dual-key rotation and `.txt`-over-`.pdf` priority. |
+| `apps/batch_coder` | Flet (`1.0+`) | `main.py` | `BatchCoder` | Dual-mode archival batch coder (`Gemini Cloud API` + `Local LLM` via Ollama/`llama.cpp`): **Mode 1** splits multi-document PDFs (`tier1_awn_header` / `tier2_copyright_footer`), screens relevance, fills CSV Columns `A–N`, and names saved PDFs by CSV row (`0008.pdf`); **Mode 2** codes existing rows with built-in `Part 1–4`, `.txt` prompts, or `.json`/`.yaml` schemas ([schema spec](./docs/BATCH_SCHEMA.md)). |
 | `apps/single_coder_desktop` | Flet (`1.0+`) | `main.py` | `SingleCoder` | Fast-track single-article coder (`Gemini Cloud API` + `Local LLM` via Ollama/`llama.cpp`) using `WEB_PROMPTS`, `BATCH_PROMPTS`, or custom `.txt` prompts with live verbatim quote verification and JSON export. |
 | `apps/highlighter_desktop` | Flet (`1.0+`) | `main.py` | `Highlighter` | On-demand `en_core_web_sm` / `md` / `lg` wheel downloader (`model_manager.py`, no `pip` required in frozen binaries); stores models in `~/Documents/MMIWG_Models` (user-configurable) and extracts 11-column NewsBank metadata. |
 | `apps/reader_web` | Streamlit | `semantic_highlighter.py` | *Source / ZIP only* | Retained for `en_core_web_trf` (PyTorch + ~500 MB weights, too large for `.exe`/`.app` bundling). |
@@ -182,7 +182,8 @@ Platform-specific one-click wrappers are organized under `pipeline/01_scraping/s
 
 ## Shared Core & Legacy Code
 
-* **`core/prompts.py`**: Contains the canonical **Part 1–4** codebook definitions (`BATCH_PROMPTS`, `WEB_PROMPTS`, and `PART_DESCRIPTIONS`). Any updates to variable definitions or exclusion criteria should be made here once so all apps stay synchronized.
+* **`core/prompts.py`**: Contains the canonical **Part 1–4** and **Articles (A–N)** codebook definitions (`BATCH_PROMPTS`, `WEB_PROMPTS`, `ARTICLES_INGEST_PROMPT`, and `PART_DESCRIPTIONS`). Any updates to variable definitions or exclusion criteria should be made here once so all apps stay synchronized.
+* **`core/article_splitter.py`**: Two-tier single-rule multi-document PDF splitter (`tier1_awn_header` → `tier2_copyright_footer`), blank-page filter, deterministic `Word Count` / verbatim `Date` / `Page #` extractor, and header-aware CSV Columns `A–N` appender.
 * **`core/schema_coder.py`**: Loads, validates, and applies custom `.json`/`.yaml` coding schemas (`prompt_file`, `presence_column`, `skip_if_filled_column`, and dot-path `mappings` — see [docs/BATCH_SCHEMA.md](./docs/BATCH_SCHEMA.md)).
 * **`core/llm_client.py`**: Unified LLM backend adapter supporting both `google-genai` Cloud API and local Ollama / OpenAI-compatible (`llama.cpp`, LM Studio) endpoints.
 * **`core/pdf_utils.py`**: Shared PyMuPDF text extraction, path sanitization, and 11-column NewsBank metadata parser.

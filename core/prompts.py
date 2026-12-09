@@ -23,4 +23,54 @@ PART_DESCRIPTIONS = {
     "Part 2": "Part 2 — Institutional & Legal Actors (tribal/state/federal officials, law enforcement, attorneys)",
     "Part 3": "Part 3 — Experts & Community Voices (academics, advocates/experts, family/friends, ordinary people)",
     "Part 4": "Part 4 — Victims & Suspects Demographics (victim list, gender/status counts, perpetrator info)",
+    "Articles (A-N)": "Articles (Cols A–N) — Relevance Filter & Article Metadata Extraction",
 }
+
+ARTICLES_INGEST_PROMPT = """You are an expert sociological research assistant screening and cataloging newspaper archives, web-only articles, and video transcripts for a comparative study of Missing and Murdered Women and Girls (spanning Indigenous/Native, Black, White, Hispanic/Latina, Asian, and racially unspecified victims in the United States).
+
+TASK 1 — RELEVANCE DETERMINATION:
+Determine whether the article is RELEVANT to the study:
+- RELEVANT:
+  1. Discusses one or more real-world (non-fictional) cases of women or girls going missing, being abducted, or being murdered/killed (including domestic violence homicides, unidentified female remains/cold cases, or Amber/Silver Alerts for women/girls), OR
+  2. Discusses activism, movements (e.g., MMIW/MMIWG/REDress), task forces, policy/legislation, or empirical statistics addressing missing and murdered women and girls.
+  * Note: Victims may be of ANY race or ethnicity (or race not specified).
+- IRRELEVANT (Reject):
+  1. Homicides or missing cases involving ONLY male victims (even if a woman is mentioned incidentally without dying or going missing).
+  2. Fictional movies, books, plays, stage adaptations, graphic novels, or art/entertainment listings that do not cover real-world missing/murdered women and girls.
+  3. General politics, labor trafficking, police reform, protests, or opinion essays that do NOT specifically center on missing or murdered women and girls.
+
+If the article is IRRELEVANT, output ONLY:
+{"status": "irrelevant"}
+
+TASK 2 — ARTICLE METADATA EXTRACTION (ONLY IF RELEVANT):
+If the article is RELEVANT, extract the bibliographic metadata for spreadsheet columns A–D, F–H, and J–K:
+1. "article_title": The clean, full headline/title. Strip any leading portal banner (e.g., "Access World News – Historical and Current"), any trailing "- Publisher - Date - page N" citation suffix, and trailing stray commas. Combine multi-line main + subheadings cleanly.
+2. "author_last": Primary author's last name. Convert ALL-CAPS names (e.g., "VICTOR CORRAL MARTINEZ") to standard Title Case ("Victor Corral Martinez" -> last name "Corral Martinez" or last token as appropriate; for standard two-word names like "Benjamin Leung" -> "Leung"). Leave as "" (empty string) if NO personal author is listed (e.g., unsigned brief, generic staff, or video transcript).
+3. "author_first": Primary author's first name (leave "" if no personal author).
+4. "other_authors": Comma-separated co-authors if more than one personal author is credited, otherwise "".
+5. "publication_year": 4-digit year (e.g., "2023"), or "" if absent.
+6. "publication_location": Format strictly as "City, County Name County, ST" (e.g., "Seattle, King County, WA" or "Bonners Ferry, Boundary County, ID") inferred from the newspaper/source header (e.g., "Seattle Weekly (WA)"). Leave "" if uncertain.
+7. "contextual_location": Format as "City, County Name County, ST" where the events/cases in the article actually take place. If multiple locations are referenced, list all of them separated by "; " or ", ". If the article discusses national statistics, federal law, or nationwide scope without a single locality, include or write "National".
+8. "date_of_publication": Publication date string verbatim from the header if present.
+9. "page_number": Printed newspaper page number (e.g., "A3", "14", "1") ONLY if an actual newspaper page is indicated; otherwise write "N/A".
+
+CRITICAL OUTPUT RULES:
+- Never guess or fabricate Word Count.
+- Output EXACTLY ONE valid JSON object at the end of your response matching one of the two schemas below:
+
+If irrelevant:
+{"status": "irrelevant"}
+
+If relevant:
+{
+  "status": "relevant",
+  "article_title": "",
+  "author_last": "",
+  "author_first": "",
+  "other_authors": "",
+  "publication_year": "",
+  "publication_location": "",
+  "contextual_location": "",
+  "date_of_publication": "",
+  "page_number": "N/A"
+}"""

@@ -25,9 +25,10 @@ from core.llm_client import (
     generate_coding_response,
 )
 from core.pdf_utils import read_source_file_content
-from core.prompts import BATCH_PROMPTS, PART_DESCRIPTIONS, WEB_PROMPTS
+from core.prompts import ARTICLES_INGEST_PROMPT, BATCH_PROMPTS, PART_DESCRIPTIONS, WEB_PROMPTS
 
 MODEL_OPTIONS_PER_PART = {
+    "Articles (A-N)": ["gemini-3.5-flash-lite", "gemma-4-31b-it", "gemini-3.1-flash-lite", "gemma-4-26b-it"],
     "Part 1": ["gemma-4-31b-it", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemma-4-26b-it"],
     "Part 2": ["gemma-4-31b-it", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
     "Part 3": ["gemma-4-31b-it", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
@@ -35,6 +36,7 @@ MODEL_OPTIONS_PER_PART = {
 }
 
 DEFAULT_MODEL_PER_PART = {
+    "Articles (A-N)": "gemini-3.5-flash-lite",
     "Part 1": "gemma-4-31b-it",
     "Part 2": "gemma-4-31b-it",
     "Part 3": "gemma-4-31b-it",
@@ -173,9 +175,11 @@ def main(page: ft.Page):
         width=260,
     )
 
+    SINGLE_CODER_PARTS = [*BATCH_PROMPTS.keys(), "Articles (A-N)"]
+
     task_dropdown = ft.Dropdown(
         label="Select Coding Part:",
-        options=[ft.dropdown.Option(key=k, text=PART_DESCRIPTIONS.get(k, k)) for k in BATCH_PROMPTS.keys()],
+        options=[ft.dropdown.Option(key=k, text=PART_DESCRIPTIONS.get(k, k)) for k in SINGLE_CODER_PARTS],
         value="Part 1",
         width=480,
     )
@@ -400,6 +404,8 @@ def main(page: ft.Page):
         allowed_models = MODEL_OPTIONS_PER_PART.get(part, [])
         model_dropdown.options = [ft.dropdown.Option(m) for m in allowed_models]
         model_dropdown.value = DEFAULT_MODEL_PER_PART.get(part, allowed_models[0] if allowed_models else "")
+        if state["custom_prompt"] is None:
+            evidence_checkbox.disabled = part == "Articles (A-N)"
         page.update()
 
     task_dropdown.on_select = on_task_changed
@@ -452,7 +458,7 @@ def main(page: ft.Page):
         prompt_status_text.value = "Prompt Source: Built-in Part 1–4 Codebook"
         prompt_status_text.color = ft.Colors.ON_SURFACE_VARIANT
         clear_prompt_btn.visible = False
-        evidence_checkbox.disabled = False
+        evidence_checkbox.disabled = task_dropdown.value == "Articles (A-N)"
         page.update()
 
     clear_prompt_btn = ft.TextButton(
@@ -534,6 +540,9 @@ def main(page: ft.Page):
         if custom_prompt:
             status_text.value = f"Analyzing using [{selected_model}] with custom prompt [{custom_prompt_name}]..."
             active_prompt = custom_prompt
+        elif part == "Articles (A-N)":
+            status_text.value = f"Analyzing using [{selected_model}] on [Articles (A-N)]..."
+            active_prompt = ARTICLES_INGEST_PROMPT
         else:
             status_text.value = f"Analyzing using [{selected_model}] on [{part}]..."
             prompt_map = WEB_PROMPTS if include_evidence else BATCH_PROMPTS

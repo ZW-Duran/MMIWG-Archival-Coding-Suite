@@ -14,12 +14,20 @@ import csv
 import json
 import os
 import re
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pymupdf as fitz  # PyMuPDF
 import flet as ft
 
+from core.article_splitter import (
+    extract_deterministic_metadata,
+    find_csv_header_row,
+    load_or_init_target_csv,
+    split_pdf_to_temp,
+    write_article_row_a_to_n,
+)
 from core.llm_client import (
     BACKEND_CLOUD,
     BACKEND_LOCAL,
@@ -28,24 +36,39 @@ from core.llm_client import (
     generate_coding_response,
 )
 from core.pdf_utils import clean_path, read_source_file_content
-from core.prompts import BATCH_PROMPTS as PROMPTS, PART_DESCRIPTIONS
+from core.prompts import ARTICLES_INGEST_PROMPT, BATCH_PROMPTS as PROMPTS, PART_DESCRIPTIONS
 from core.schema_coder import apply_schema_to_row, load_coding_schema
 
 
 def locate_source_file_by_row_index(row_idx: int, directory: str) -> str:
+    """Find matching 4-digit (0008.pdf) or 3-digit (008.pdf) TXT/PDF file, prioritizing .txt."""
     if not directory or not os.path.exists(directory):
         return None
-    target_prefix = str(row_idx).zfill(3).lower()
-    target_txt = f"{target_prefix}.txt"
-    target_pdf = f"{target_prefix}.pdf"
+    p4 = str(row_idx).zfill(4).lower()
+    p3 = str(row_idx).zfill(3).lower()
+    exact_txts = (f"{p4}.txt", f"{p3}.txt")
+    exact_pdfs = (f"{p4}.pdf", f"{p3}.pdf")
+    prefix_re = re.compile(rf"^(?:{re.escape(p4)}|{re.escape(p3)})(?:[^0-9]|$)")
 
     found_pdf = None
     for root, _, files in os.walk(directory):
         files_lower = {f.lower(): f for f in files}
-        if target_txt in files_lower:
-            return os.path.join(root, files_lower[target_txt])
-        if target_pdf in files_lower and not found_pdf:
-            found_pdf = os.path.join(root, files_lower[target_pdf])
+        for target_txt in exact_txts:
+            if target_txt in files_lower:
+                return os.path.join(root, files_lower[target_txt])
+        for f_low, orig in sorted(files_lower.items()):
+            if f_low.endswith(".txt") and prefix_re.match(f_low):
+                return os.path.join(root, orig)
+        if not found_pdf:
+            for target_pdf in exact_pdfs:
+                if target_pdf in files_lower:
+                    found_pdf = os.path.join(root, files_lower[target_pdf])
+                    break
+        if not found_pdf:
+            for f_low, orig in sorted(files_lower.items()):
+                if f_low.endswith(".pdf") and prefix_re.match(f_low):
+                    found_pdf = os.path.join(root, orig)
+                    break
 
     return found_pdf
 
@@ -58,6 +81,7 @@ MODEL_OPTIONS_PER_PART = {
     "Part 2": ["gemma-4-31b-it", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
     "Part 3": ["gemma-4-31b-it", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
     "Part 4": ["gemini-3.5-flash-lite", "gemma-4-31b-it", "gemini-3.1-flash-lite"],
+    "Articles (A-N)": ["gemini-3.5-flash-lite", "gemma-4-31b-it", "gemini-3.1-flash-lite", "gemma-4-26b-it"],
 }
 
 DEFAULT_MODEL_PER_PART = {
@@ -65,6 +89,7 @@ DEFAULT_MODEL_PER_PART = {
     "Part 2": "gemma-4-31b-it",
     "Part 3": "gemma-4-31b-it",
     "Part 4": "gemini-3.5-flash-lite",
+    "Articles (A-N)": "gemini-3.5-flash-lite",
 }
 
 
@@ -265,6 +290,116 @@ def process_single_row(task):
         return idx, row, False, f"❌ Row [{idx}] Backfill error: {e}"
 
 
+def parse_ingest_response(raw_response: str) -> tuple[bool | None, dict | None]:
+    """Parse relevance decision and A–N metadata JSON from raw LLM output."""
+    if not raw_response or not raw_response.strip():
+        return None, None
+
+    clean_text = re.sub(r"```json\s*|\s*```", "", raw_response).strip()
+    start_idx = clean_text.find("{")
+    end_idx = clean_text.rfind("}")
+
+    if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
+        json_str = clean_text[start_idx : end_idx + 1]
+        try:
+            data = json.loads(json_str)
+            if isinstance(data, dict):
+                status = str(data.get("status", "")).strip().lower()
+                if status == "irrelevant":
+                    return False, None
+                if status == "relevant" or data.get("article_title") is not None:
+                    return True, data
+        except Exception:
+            pass
+
+    if re.search(r'"status"\s*:\s*"irrelevant"|\birrelevant\b', clean_text, re.I):
+        return False, None
+
+    return None, None
+
+
+def process_ingest_slice(task):
+    """Screen a sliced article PDF and extract Columns A–N if relevant."""
+    (
+        slice_idx,
+        total_slices,
+        slice_path,
+        system_instruction,
+        model_name,
+        key1,
+        key2,
+        backend,
+        local_url,
+        ui_meta,
+        stop_event,
+    ) = task
+
+    if stop_event.is_set():
+        return slice_idx, slice_path, "cancelled", None, f"⏹️ Slice [{slice_idx}/{total_slices}]: Cancelled by user."
+
+    try:
+        full_text = read_source_file_content(slice_path)
+    except Exception as e:
+        return slice_idx, slice_path, "error", None, f"❌ Slice [{slice_idx}/{total_slices}] Read failed: {e}"
+
+    if not full_text.strip():
+        return slice_idx, slice_path, "irrelevant", None, f"⏭️ Slice [{slice_idx}/{total_slices}]: Empty slice, skipped."
+
+    prompt = f"{system_instruction}\n\nArticle Text:\n{full_text}"
+    if backend == BACKEND_CLOUD:
+        current_key = key1.strip() if (not key2.strip() or slice_idx % 2 != 0) else key2.strip()
+    else:
+        current_key = ""
+
+    try:
+        raw_res = generate_coding_response(
+            prompt=prompt,
+            model_name=model_name,
+            backend=backend,
+            api_key=current_key,
+            local_base_url=local_url,
+        )
+    except Exception as e:
+        return slice_idx, slice_path, "error", None, f"❌ Slice [{slice_idx}/{total_slices}] LLM error: {e}"
+
+    is_relevant, parsed = parse_ingest_response(raw_res)
+    if is_relevant is False:
+        return slice_idx, slice_path, "irrelevant", None, f"⏭️ Slice [{slice_idx}/{total_slices}]: Irrelevant, skipped."
+    if is_relevant is None or not isinstance(parsed, dict):
+        return slice_idx, slice_path, "error", None, f"⚠️ Slice [{slice_idx}/{total_slices}]: Invalid LLM response."
+
+    det = extract_deterministic_metadata(full_text, doc_type=ui_meta["doc_type"])
+
+    title = str(parsed.get("article_title") or "").strip()
+    author_last = str(parsed.get("author_last") or "").strip()
+    author_first = str(parsed.get("author_first") or "").strip()
+    other_authors = str(parsed.get("other_authors") or "").strip()
+    pub_year = det["publication_year"] or str(parsed.get("publication_year") or "").strip()
+    pub_loc = ui_meta["pub_location"] or str(parsed.get("publication_location") or "").strip()
+    ctx_loc = str(parsed.get("contextual_location") or "").strip()
+    pub_date = det["date_of_publication"] or str(parsed.get("date_of_publication") or "").strip()
+    page_num = det["page_number"] or str(parsed.get("page_number") or "N/A").strip() or "N/A"
+    word_count = det["word_count"]  # strictly deterministic; never count words via LLM
+
+    values_a_to_n = [
+        title,                  # A
+        author_last,            # B
+        author_first,           # C
+        other_authors,          # D
+        ui_meta["publisher"],   # E (UI required)
+        pub_year,               # F
+        pub_loc,                # G (UI optional -> LLM fallback)
+        ctx_loc,                # H
+        ui_meta["news_source"], # I (UI default: Access World News)
+        pub_date,               # J (verbatim date)
+        page_num,               # K
+        ui_meta["doc_type"],    # L (UI required)
+        "",                     # M (blank for Google Drive upload link)
+        word_count,             # N (deterministic Word Count)
+    ]
+    return slice_idx, slice_path, "relevant", values_a_to_n, title or os.path.basename(slice_path)
+
+
 # ==============================================================================
 # 4. Flet Desktop UI
 # ==============================================================================
@@ -277,6 +412,7 @@ def main(page: ft.Page):
     page.window.height = 860
 
     state = {
+        "mode": "ingest",
         "running": False,
         "stop_event": threading.Event(),
         "log_lock": threading.Lock(),
@@ -285,7 +421,122 @@ def main(page: ft.Page):
         "custom_schema": None,
     }
 
-    # --- Section 1: File & Directory Paths ---
+    # --- Section 1A: Mode 1 (Split & Ingest Multi-PDF -> Columns A–N) ---
+    ingest_pdf_input = ft.TextField(
+        label="Input Multi-PDF File or PDF Folder",
+        value="",
+        hint_text="Select a multi-document PDF file or folder containing downloaded OCRed PDFs...",
+        expand=True,
+        dense=True,
+    )
+    ingest_csv_input = ft.TextField(
+        label="Target CSV Path (Amend / Create)",
+        value="./list.csv",
+        expand=True,
+        dense=True,
+    )
+    ingest_rel_dir_input = ft.TextField(
+        label="Relevant PDFs Output Folder",
+        value="./relevant",
+        hint_text="Relevant articles will be saved here named by CSV row number (e.g., 0008.pdf)",
+        expand=True,
+        dense=True,
+    )
+    publisher_input = ft.TextField(
+        label="Newspaper / Publisher (Col E) *",
+        value="",
+        hint_text="Required, e.g. Seattle Weekly",
+        width=250,
+        dense=True,
+    )
+    doc_type_input = ft.TextField(
+        label="Type (Col L) *",
+        value="Newspaper",
+        hint_text="Required, e.g. Newspaper, Blog, Video Transcript",
+        width=230,
+        dense=True,
+    )
+    news_source_input = ft.TextField(
+        label="News Source (Col I)",
+        value="Access World News",
+        width=200,
+        dense=True,
+    )
+    pub_location_input = ft.TextField(
+        label="Publication Location (Col G, Optional)",
+        value="",
+        hint_text="Optional: City, County, ST (blank = AI infers)",
+        width=280,
+        dense=True,
+    )
+    cleanup_temp_checkbox = ft.Checkbox(
+        label="Auto-delete temporary sliced PDFs after completion",
+        value=True,
+    )
+
+    ingest_pdf_picker = ft.FilePicker()
+    ingest_folder_picker = ft.FilePicker()
+    ingest_csv_picker = ft.FilePicker()
+    ingest_rel_dir_picker = ft.FilePicker()
+
+    async def on_pick_ingest_pdf(e):
+        files = await ingest_pdf_picker.pick_files(
+            dialog_title="Select Multi-Document PDF",
+            allow_multiple=False,
+            allowed_extensions=["pdf"],
+        )
+        if files and files[0].path:
+            ingest_pdf_input.value = clean_path(files[0].path)
+            page.update()
+
+    async def on_pick_ingest_folder(e):
+        path = await ingest_folder_picker.get_directory_path(
+            dialog_title="Select Folder Containing OCRed PDFs",
+        )
+        if path:
+            ingest_pdf_input.value = clean_path(path)
+            page.update()
+
+    async def on_browse_ingest_csv(e):
+        files = await ingest_csv_picker.pick_files(
+            dialog_title="Select Target CSV to Amend",
+            allow_multiple=False,
+            allowed_extensions=["csv"],
+        )
+        if files and files[0].path:
+            ingest_csv_input.value = clean_path(files[0].path)
+            page.update()
+
+    async def on_browse_ingest_rel_dir(e):
+        path = await ingest_rel_dir_picker.get_directory_path(
+            dialog_title="Select Relevant PDFs Output Folder",
+        )
+        if path:
+            ingest_rel_dir_input.value = clean_path(path)
+            page.update()
+
+    btn_pick_ingest_pdf = ft.OutlinedButton(
+        content="Pick PDF",
+        icon=ft.Icons.PICTURE_AS_PDF,
+        on_click=on_pick_ingest_pdf,
+    )
+    btn_pick_ingest_folder = ft.OutlinedButton(
+        content="Pick Folder",
+        icon=ft.Icons.FOLDER_OPEN,
+        on_click=on_pick_ingest_folder,
+    )
+    btn_browse_ingest_csv = ft.OutlinedButton(
+        content="Browse",
+        icon=ft.Icons.FILE_OPEN,
+        on_click=on_browse_ingest_csv,
+    )
+    btn_browse_ingest_rel = ft.OutlinedButton(
+        content="Browse",
+        icon=ft.Icons.FOLDER_OPEN,
+        on_click=on_browse_ingest_rel_dir,
+    )
+
+    # --- Section 1B: Mode 2 (Code Existing CSV -> Part 1–4 / Schema) ---
     csv_input = ft.TextField(
         label="Input CSV Path",
         value="./list.csv",
@@ -375,15 +626,22 @@ def main(page: ft.Page):
 
     prompt_picker = ft.FilePicker()
     prompt_status_text = ft.Text(
-        "Prompt Source: Built-in Part 1–4 Codebook",
+        "Prompt Source: Built-in Articles (Cols A–N) Codebook",
         size=12,
         color=ft.Colors.ON_SURFACE_VARIANT,
     )
 
+    def _default_prompt_label() -> str:
+        return (
+            "Prompt Source: Built-in Articles (Cols A–N) Codebook"
+            if state["mode"] == "ingest"
+            else "Prompt Source: Built-in Part 1–4 Codebook"
+        )
+
     def on_clear_prompt(e):
         state["custom_prompt"] = None
         state["custom_prompt_name"] = None
-        prompt_status_text.value = "Prompt Source: Built-in Part 1–4 Codebook"
+        prompt_status_text.value = _default_prompt_label()
         prompt_status_text.color = ft.Colors.ON_SURFACE_VARIANT
         clear_prompt_btn.visible = False
         page.update()
@@ -628,8 +886,21 @@ def main(page: ft.Page):
 
     def set_running_ui(is_running: bool):
         state["running"] = is_running
+        mode_selector.disabled = is_running
         start_btn.disabled = is_running
         stop_btn.disabled = not is_running
+        ingest_pdf_input.disabled = is_running
+        ingest_csv_input.disabled = is_running
+        ingest_rel_dir_input.disabled = is_running
+        publisher_input.disabled = is_running
+        doc_type_input.disabled = is_running
+        news_source_input.disabled = is_running
+        pub_location_input.disabled = is_running
+        cleanup_temp_checkbox.disabled = is_running
+        btn_pick_ingest_pdf.disabled = is_running
+        btn_pick_ingest_folder.disabled = is_running
+        btn_browse_ingest_csv.disabled = is_running
+        btn_browse_ingest_rel.disabled = is_running
         csv_input.disabled = is_running
         out_csv_input.disabled = is_running
         ocred_dir_input.disabled = is_running
@@ -661,7 +932,210 @@ def main(page: ft.Page):
 
     stop_btn.on_click = on_stop_click
 
-    def on_start_click(e):
+    def _sync_ingest_paths_to_code_mode():
+        ing_csv = clean_path(ingest_csv_input.value or "")
+        ing_rel = clean_path(ingest_rel_dir_input.value or "")
+        if ing_csv and (csv_input.value or "").strip() in ("", "./list.csv", "list.csv"):
+            csv_input.value = ing_csv
+        if ing_csv and (out_csv_input.value or "").strip() in ("", "./list_coded.csv", "list_coded.csv"):
+            out_csv_input.value = ing_csv
+        if ing_rel and (ocred_dir_input.value or "").strip() in ("", "./ocred", "ocred"):
+            ocred_dir_input.value = ing_rel
+
+    def _run_ingest_mode(key1: str, key2: str, backend: str, local_url: str, model_name: str):
+        pdf_source_p = clean_path(ingest_pdf_input.value or "")
+        csv_p = clean_path(ingest_csv_input.value or "")
+        rel_dir_p = clean_path(ingest_rel_dir_input.value or "")
+        ingest_pdf_input.value = pdf_source_p
+        ingest_csv_input.value = csv_p
+        ingest_rel_dir_input.value = rel_dir_p
+
+        publisher = (publisher_input.value or "").strip()
+        doc_type = (doc_type_input.value or "").strip()
+        news_source = (news_source_input.value or "").strip() or "Access World News"
+        pub_location = (pub_location_input.value or "").strip()
+        cleanup_temp = bool(cleanup_temp_checkbox.value)
+
+        if not pdf_source_p or not os.path.exists(pdf_source_p):
+            status_text.value = f"❌ Error: Input PDF file or folder not found: {pdf_source_p}"
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+        if not csv_p:
+            status_text.value = "❌ Error: Please provide a Target CSV Path."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+        if not rel_dir_p:
+            status_text.value = "❌ Error: Please provide a Relevant PDFs Output Folder."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+        if not publisher:
+            status_text.value = "❌ Error: Newspaper / Publisher (Col E) is required."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+        if not doc_type:
+            status_text.value = "❌ Error: Type (Col L) is required."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+
+        if os.path.isfile(pdf_source_p):
+            input_pdfs = [pdf_source_p]
+        else:
+            input_pdfs = [
+                os.path.join(pdf_source_p, fn)
+                for fn in sorted(os.listdir(pdf_source_p))
+                if fn.lower().endswith(".pdf") and os.path.isfile(os.path.join(pdf_source_p, fn))
+            ]
+
+        if not input_pdfs:
+            status_text.value = "❌ Error: No .pdf files found at selected input path."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+
+        custom_prompt_val = state["custom_prompt"]
+        custom_prompt_name = state["custom_prompt_name"]
+        system_instruction = custom_prompt_val if custom_prompt_val else ARTICLES_INGEST_PROMPT
+        ui_meta = {
+            "publisher": publisher,
+            "doc_type": doc_type,
+            "news_source": news_source,
+            "pub_location": pub_location,
+        }
+
+        with state["log_lock"]:
+            log_list.controls.clear()
+        progress_bar.value = 0
+        state["stop_event"].clear()
+        set_running_ui(True)
+        status_text.value = "Splitting PDFs & running relevance screening..."
+        status_text.color = ft.Colors.BLUE_700
+        page.update()
+
+        def worker():
+            temp_dir = os.path.join(rel_dir_p, "_temp_split")
+            try:
+                os.makedirs(rel_dir_p, exist_ok=True)
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                os.makedirs(temp_dir, exist_ok=True)
+
+                prompt_label = f"Custom ({custom_prompt_name})" if custom_prompt_val else "Built-in Articles (A–N)"
+                append_log(f"🚀 Starting Mode 1 [Split & Ingest Cols A–N] using [{model_name}] ({prompt_label})...")
+                append_log(f"📄 Input PDFs: {len(input_pdfs)} file(s)")
+                append_log(f"💾 Target CSV: {csv_p}")
+                append_log(f"📂 Relevant Output Folder: {rel_dir_p}")
+                append_log(f"🏷️ Publisher='{publisher}' | Type='{doc_type}' | Source='{news_source}'")
+
+                all_slices: list[str] = []
+                seq = 1
+                for src_pdf in input_pdfs:
+                    if state["stop_event"].is_set():
+                        break
+                    slices, rule_used = split_pdf_to_temp(src_pdf, temp_dir, start_seq=seq)
+                    all_slices.extend(slices)
+                    seq += len(slices)
+                    append_log(f"✂️ Split '{os.path.basename(src_pdf)}' -> {len(slices)} article(s) [{rule_used}]")
+
+                total_slices = len(all_slices)
+                if total_slices == 0:
+                    append_log("⚠️ No non-blank article slices produced.")
+                    status_text.value = "⚠️ No article slices found."
+                    status_text.color = ft.Colors.ORANGE_700
+                    return
+
+                rows, header_idx, write_idx = load_or_init_target_csv(csv_p)
+                append_log(
+                    f"📊 CSV Header on Row {header_idx + 1}; appending relevant articles starting at Row {write_idx + 1}."
+                )
+
+                tasks = [
+                    (
+                        i,
+                        total_slices,
+                        s_path,
+                        system_instruction,
+                        model_name,
+                        key1,
+                        key2,
+                        backend,
+                        local_url,
+                        ui_meta,
+                        state["stop_event"],
+                    )
+                    for i, s_path in enumerate(all_slices, start=1)
+                ]
+
+                completed = 0
+                relevant_count = 0
+                irrelevant_count = 0
+                error_count = 0
+                workers = 1 if backend == BACKEND_LOCAL else 2
+
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    for slice_idx, slice_path, outcome, values_a_to_n, info in executor.map(
+                        process_ingest_slice, tasks
+                    ):
+                        completed += 1
+                        if outcome == "relevant" and values_a_to_n is not None:
+                            relevant_count += 1
+                            csv_row_num = write_idx + 1
+                            dest_pdf_name = f"{csv_row_num:04d}.pdf"
+                            dest_pdf_path = os.path.join(rel_dir_p, dest_pdf_name)
+                            shutil.copy2(slice_path, dest_pdf_path)
+
+                            write_article_row_a_to_n(rows, write_idx, values_a_to_n)
+                            os.makedirs(os.path.dirname(os.path.abspath(csv_p)), exist_ok=True)
+                            with open(csv_p, mode="w", encoding="utf-8", newline="") as f_write:
+                                csv.writer(f_write, quoting=csv.QUOTE_MINIMAL).writerows(rows)
+
+                            append_log(
+                                f"✅ Slice [{slice_idx}/{total_slices}] RELEVANT -> Row {csv_row_num} ({dest_pdf_name}) | {info[:60]}"
+                            )
+                            write_idx += 1
+                        elif outcome == "irrelevant":
+                            irrelevant_count += 1
+                            append_log(info)
+                        else:
+                            error_count += 1
+                            append_log(info)
+
+                        progress_bar.value = completed / total_slices
+                        status_text.value = (
+                            f"Screening {completed}/{total_slices} | Relevant: {relevant_count} | Irrelevant: {irrelevant_count}"
+                        )
+                        status_text.color = ft.Colors.BLUE_700
+                        page.update()
+
+                # Keep Mode 2 fields aligned with Mode 1 outputs for seamless Part 1–4 coding
+                csv_input.value = csv_p
+                out_csv_input.value = csv_p
+                ocred_dir_input.value = rel_dir_p
+
+                append_log("=" * 45)
+                summary = (
+                    f"Complete! Relevant: {relevant_count} saved, "
+                    f"Irrelevant: {irrelevant_count} skipped, Errors: {error_count}."
+                )
+                append_log(f"🎉 {summary}")
+                status_text.value = f"🎉 {summary}"
+                status_text.color = ft.Colors.ORANGE_700 if state["stop_event"].is_set() else ft.Colors.GREEN_700
+            except Exception as ex:
+                status_text.value = f"❌ Error: {ex}"
+                status_text.color = ft.Colors.RED_700
+                append_log(f"❌ Ingest error: {ex}")
+            finally:
+                if cleanup_temp and os.path.exists(temp_dir):
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    append_log("🧹 Cleaned up temporary _temp_split folder.")
+                set_running_ui(False)
+
+        page.run_thread(worker)
+
+    def _run_code_mode(key1: str, key2: str, backend: str, local_url: str, model_name: str):
         csv_p = clean_path(csv_input.value or "")
         out_csv_p = clean_path(out_csv_input.value or "")
         ocred_dir_p = clean_path(ocred_dir_input.value or "")
@@ -669,34 +1143,12 @@ def main(page: ft.Page):
         csv_input.value = csv_p
         out_csv_input.value = out_csv_p
         ocred_dir_input.value = ocred_dir_p
-
-        key1 = (key1_input.value or "").strip()
-        key2 = (key2_input.value or "").strip()
         part = task_dropdown.value
-        backend = backend_dropdown.value or BACKEND_CLOUD
-        local_url = (local_url_input.value or DEFAULT_LOCAL_URL).strip()
-        model_name = (
-            (local_model_input.value or "").strip()
-            if backend == BACKEND_LOCAL
-            else model_dropdown.value
-        )
 
         try:
             start_r_val = max(1, int((start_row_input.value or "0").strip()))
         except Exception:
             start_r_val = 1
-
-        if backend == BACKEND_CLOUD and not key1:
-            status_text.value = "❌ Error: Please input API Key 1 before starting."
-            status_text.color = ft.Colors.RED_700
-            page.update()
-            return
-
-        if backend == BACKEND_LOCAL and not model_name:
-            status_text.value = "❌ Error: Please enter or detect a Local Model Name."
-            status_text.color = ft.Colors.RED_700
-            page.update()
-            return
 
         if not csv_p or not os.path.exists(csv_p):
             status_text.value = f"❌ Error: CSV file not found: {csv_p}"
@@ -737,10 +1189,10 @@ def main(page: ft.Page):
                 else:
                     mode_label = part
                     prompt_label = f"Custom ({custom_prompt_name})" if custom_prompt_val else f"Built-in {part}"
-                append_log(f"🚀 Initializing Batch Process [{mode_label}] using [{model_name}] ({prompt_label})...")
+                append_log(f"🚀 Initializing Mode 2 [{mode_label}] using [{model_name}] ({prompt_label})...")
                 append_log(f"📖 CSV Input: {csv_p}")
                 append_log(f"💾 CSV Output: {out_csv_p}")
-                append_log(f"📂 Source Folder: {ocred_dir_p} (TXT Preferred over PDF, All Depths)")
+                append_log(f"📂 Source Folder: {ocred_dir_p} (4/3-digit match, TXT preferred over PDF)")
                 append_log(f"📍 Start Row Index: {start_r_val}")
 
                 source_csv = out_csv_p if os.path.exists(out_csv_p) else csv_p
@@ -751,9 +1203,10 @@ def main(page: ft.Page):
                     with open(source_csv, mode="r", encoding="gbk", errors="ignore", newline="") as f:
                         rows = list(csv.reader(f))
 
+                header_row_1based = find_csv_header_row(rows) + 1
                 todo_tasks = []
                 for idx, row in enumerate(rows, start=1):
-                    if idx < start_r_val or idx == 1 or len(row) < 4:
+                    if idx < start_r_val or idx <= header_row_1based or len(row) < 4:
                         continue
 
                     if custom_schema_val is not None:
@@ -845,6 +1298,34 @@ def main(page: ft.Page):
 
         page.run_thread(worker)
 
+    def on_start_click(e):
+        key1 = (key1_input.value or "").strip()
+        key2 = (key2_input.value or "").strip()
+        backend = backend_dropdown.value or BACKEND_CLOUD
+        local_url = (local_url_input.value or DEFAULT_LOCAL_URL).strip()
+        model_name = (
+            (local_model_input.value or "").strip()
+            if backend == BACKEND_LOCAL
+            else model_dropdown.value
+        )
+
+        if backend == BACKEND_CLOUD and not key1:
+            status_text.value = "❌ Error: Please input API Key 1 before starting."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+
+        if backend == BACKEND_LOCAL and not model_name:
+            status_text.value = "❌ Error: Please enter or detect a Local Model Name."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+
+        if state["mode"] == "ingest":
+            _run_ingest_mode(key1, key2, backend, local_url, model_name)
+        else:
+            _run_code_mode(key1, key2, backend, local_url, model_name)
+
     start_btn.on_click = on_start_click
 
     def toggle_theme(e):
@@ -862,6 +1343,7 @@ def main(page: ft.Page):
 
     # --- Assemble Layout ---
     notice_banner = ft.Card(
+        visible=False,
         content=ft.Container(
             bgcolor=ft.Colors.ERROR_CONTAINER,
             border=ft.Border.all(1.5, ft.Colors.RED_400),
@@ -878,14 +1360,115 @@ def main(page: ft.Page):
                     ft.Text(
                         "1. Please ensure that the column structure of your input CSV (list.csv) is perfectly aligned with the selected Part's backfill column specifications!\n"
                         "2. The program relies on specific column indexes (Part 1: P~Y columns, Part 2: AD~AH columns, Part 3: AI/AJ/AM/AN columns, Part 4: AK/AL/AO~AV and AW+ victim details columns).\n"
-                        "3. Source file priority reading mechanism: If both .txt and .pdf files exist at the same row number (e.g., 007.txt and 007.pdf), the program will prioritize reading the .txt file.",
+                        "3. Source file priority reading mechanism: If both .txt and .pdf files exist at the same row number (e.g., 0008.txt / 0008.pdf or 008.pdf), the program will prioritize reading the .txt file.",
                         size=12,
                         color=ft.Colors.ON_ERROR_CONTAINER,
                     ),
                 ],
                 spacing=6,
             ),
-        )
+        ),
+    )
+
+    ingest_card = ft.Card(
+        visible=True,
+        content=ft.Container(
+            padding=15,
+            content=ft.Column(
+                [
+                    ft.Text("1. Multi-PDF Input, Target CSV & Metadata (Columns A–N)", size=15, weight=ft.FontWeight.BOLD),
+                    ft.Row([ingest_pdf_input, btn_pick_ingest_pdf, btn_pick_ingest_folder]),
+                    ft.Row([ingest_csv_input, btn_browse_ingest_csv]),
+                    ft.Row([ingest_rel_dir_input, btn_browse_ingest_rel]),
+                    ft.Row(
+                        [publisher_input, doc_type_input, news_source_input, pub_location_input],
+                        spacing=12,
+                        wrap=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    cleanup_temp_checkbox,
+                ],
+                spacing=10,
+            ),
+        ),
+    )
+
+    code_paths_card = ft.Card(
+        visible=False,
+        content=ft.Container(
+            padding=15,
+            content=ft.Column(
+                [
+                    ft.Text("1. File & Directory Paths", size=15, weight=ft.FontWeight.BOLD),
+                    ft.Row([csv_input, browse_csv_btn]),
+                    ft.Row([out_csv_input, browse_out_csv_btn]),
+                    ft.Row([ocred_dir_input, browse_dir_btn]),
+                ],
+                spacing=10,
+            ),
+        ),
+    )
+
+    schema_row = ft.Row(
+        [load_schema_btn, clear_schema_btn, schema_status_text],
+        spacing=12,
+        wrap=True,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        visible=False,
+    )
+    task_dropdown.visible = False
+    start_row_input.visible = False
+    start_btn.content = "Start Split & Ingest (Cols A–N)"
+    model_dropdown.options = [ft.dropdown.Option(m) for m in MODEL_OPTIONS_PER_PART["Articles (A-N)"]]
+    model_dropdown.value = DEFAULT_MODEL_PER_PART["Articles (A-N)"]
+
+    def on_mode_change(e):
+        selected = e.control.selected
+        mode_val = selected[0] if selected else "ingest"
+        state["mode"] = mode_val
+        is_ingest = mode_val == "ingest"
+
+        ingest_card.visible = is_ingest
+        code_paths_card.visible = not is_ingest
+        notice_banner.visible = not is_ingest
+        task_dropdown.visible = not is_ingest
+        start_row_input.visible = not is_ingest
+        schema_row.visible = not is_ingest
+        start_btn.content = "Start Split & Ingest (Cols A–N)" if is_ingest else "Start Batch Analysis"
+
+        if not state["custom_prompt"]:
+            prompt_status_text.value = _default_prompt_label()
+
+        if is_ingest:
+            allowed = MODEL_OPTIONS_PER_PART["Articles (A-N)"]
+            model_dropdown.options = [ft.dropdown.Option(m) for m in allowed]
+            model_dropdown.value = DEFAULT_MODEL_PER_PART["Articles (A-N)"]
+        else:
+            _sync_ingest_paths_to_code_mode()
+            part = task_dropdown.value or "Part 1"
+            allowed = MODEL_OPTIONS_PER_PART.get(part, [])
+            model_dropdown.options = [ft.dropdown.Option(m) for m in allowed]
+            model_dropdown.value = DEFAULT_MODEL_PER_PART.get(part, allowed[0] if allowed else "")
+
+        page.update()
+
+    mode_selector = ft.SegmentedButton(
+        selected=["ingest"],
+        allow_empty_selection=False,
+        allow_multiple_selection=False,
+        on_change=on_mode_change,
+        segments=[
+            ft.Segment(
+                value="ingest",
+                label="Mode 1: Split & Ingest PDFs (Cols A–N)",
+                icon=ft.Icons.CONTENT_CUT,
+            ),
+            ft.Segment(
+                value="code",
+                label="Mode 2: Code Existing CSV (Part 1–4 / Schema)",
+                icon=ft.Icons.TABLE_CHART,
+            ),
+        ],
     )
 
     page.add(
@@ -898,25 +1481,14 @@ def main(page: ft.Page):
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
         ft.Text(
-            "Batch process archival documents across all directory depths (TXT preferred over PDF).",
+            "End-to-end archival batch suite: split multi-document PDFs into Columns A–N or code existing rows (Part 1–4).",
             size=13,
             color=ft.Colors.ON_SURFACE_VARIANT,
         ),
+        mode_selector,
         notice_banner,
-        ft.Card(
-            content=ft.Container(
-                padding=15,
-                content=ft.Column(
-                    [
-                        ft.Text("1. File & Directory Paths", size=15, weight=ft.FontWeight.BOLD),
-                        ft.Row([csv_input, browse_csv_btn]),
-                        ft.Row([out_csv_input, browse_out_csv_btn]),
-                        ft.Row([ocred_dir_input, browse_dir_btn]),
-                    ],
-                    spacing=10,
-                ),
-            )
-        ),
+        ingest_card,
+        code_paths_card,
         ft.Card(
             content=ft.Container(
                 padding=15,
@@ -935,12 +1507,7 @@ def main(page: ft.Page):
                             wrap=True,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
-                        ft.Row(
-                            [load_schema_btn, clear_schema_btn, schema_status_text],
-                            spacing=12,
-                            wrap=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
+                        schema_row,
                         keys_row,
                         local_row,
                     ],

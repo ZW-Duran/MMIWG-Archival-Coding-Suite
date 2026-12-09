@@ -111,31 +111,46 @@ The downloader automatically names files using **three-digit zero-padded row ind
 
 ### App 3: Batch Coder (`BatchCoder`)
 
-**Purpose**: Reads an entire CSV and its corresponding pre-extracted articles (`001.txt`, `002.txt`, etc.), analyzes them with Gemini LLM, and backfills qualitative/quantitative coding variables into the CSV.
+**Purpose**: Dual-mode batch automation tool supporting both **Mode 1: Split & Ingest Multi-Document PDFs (Columns `A–N`)** and **Mode 2: Code Existing CSV Rows (`Part 1–4` or Custom Schema)**, using either **Gemini Cloud API** or a **Local LLM (`Ollama / llama.cpp`)**.
 
-#### ⚠️ Strict File Naming Requirement
-The matching engine looks for files using the **three-digit zero-padded row prefix** (`001`, `002`, `003`...):
-* ✅ Supported: `001.txt`, `001.pdf`, `002_document.txt`, `002 Press.pdf`
+#### Mode 1: Split & Ingest Multi-Document PDFs (Columns `A–N`)
+Use this when you download multi-article PDF packets (e.g., from Access World News / NewsBank), OCR them via **OCRProcessor**, and want to split, filter for relevance, extract bibliographic columns `A–N`, and save row-numbered PDFs in one pass:
+1. Switch the top selector to **Mode 1: Split & Ingest PDFs (Cols A–N)**.
+2. Click **Pick PDF** (for a single multi-document PDF) or **Pick Folder** (for multiple OCRed PDFs).
+3. Select your **Target CSV Path** (automatically skips spreadsheet header rows and blank trailing rows, appending right after the last filled article) and your **Relevant PDFs Output Folder** (e.g., `./relevant`).
+4. Fill in the required batch metadata shown on your download source:
+   * **Newspaper / Publisher (`Col E` *)** and **Type (`Col L` *)** (e.g., `Newspaper`, `Blog`, `Video Transcript`).
+   * **News Source (`Col I`)** (defaults to `Access World News`) and optional **Publication Location (`Col G`)** (`City, County, ST` — leave blank if you want the LLM to infer it).
+5. Click **Start Split & Ingest (Cols A–N)**:
+   * Irrelevant articles (e.g., male-only cases or fictional reviews) are automatically skipped and never written to CSV.
+   * Each relevant article is saved directly as `0008.pdf` (4-digit CSV row number) inside your output folder, with `Link (Col M)` left blank for Google Drive upload later, and `Word Count (Col N)` extracted verbatim only when printed in the article.
+   * Temporary split slices (`_temp_split`) are deleted automatically when finished (toggle via the checkbox if you want to inspect them).
+
+#### Mode 2: Code Existing CSV (`Part 1–4` / Custom Schema)
+
+##### ⚠️ File Naming Requirement (`0008` or `008`)
+The matching engine looks for files using the **4-digit (`0008`) or 3-digit (`008`) zero-padded row prefix**:
+* ✅ Supported: `0008.pdf`, `008.txt`, `001.pdf`, `002_document.txt`, `002 Press.pdf`
 * ❌ Not Recognized: `1.pdf`, `2.txt`, `article_20.pdf`
 *(If your files are named `1.pdf` or `highlighted_1_document.pdf`, use the renaming utility in `pipeline/02_preprocessing/rename_numbered_pdfs.py` first).*
 
 > [!TIP]
 > If both `002.txt` and `002.pdf` exist in your folder, `BatchCoder` **automatically prioritizes `.txt`**, ensuring the cleanest raw text without PDF formatting artifacts.
 
-#### Smart Resume & Skip Logic
-* **How Rows Are Selected**: For each row, `BatchCoder` checks two conditions:
+##### Smart Resume & Skip Logic
+* **How Rows Are Selected**: For each row below the detected `Article Title` header, `BatchCoder` checks two conditions:
   1. **Presence Check (Column `E`)**: Must be **non-empty** (typically a column that is always filled whenever an article file exists and needs coding).
   2. **Target Coding Column Check**: The first output column for the selected Part (e.g., `mmiwg_mentioned` for Part 1) must be **empty**.
 * **Never Overwrites Existing Work**: If the target coding column already has a value, the row is automatically skipped. You can safely stop and resume anytime.
 * **Pro Tip (Batch-Skipping Unwanted Rows with Formulas)**: In Google Sheets or Excel, you can use a formula to intentionally pre-fill the target coding column on unwanted rows (e.g., with `"SKIP"` or `"N/A"`). Because those cells are no longer empty, `BatchCoder` will automatically skip them without wasting API calls.
-* **Start Row**: Defaults to `0` (or `1`), which tells the app to check the entire spreadsheet from the beginning and only process un-coded rows.
+* **Start Row**: Defaults to `0` (or `1`), which tells the app to check the entire spreadsheet below the header row and only process un-coded rows.
 
-#### Step-by-Step
-1. Launch **BatchCoder**.
+##### Step-by-Step (Mode 2)
+1. Switch the top selector to **Mode 2: Code Existing CSV (Part 1–4 / Schema)**.
 2. **File Paths**:
    * **Input CSV**: Select your source CSV.
    * **Output CSV**: Select where results will be written (e.g., `list_coded.csv`).
-   * **Source Files Directory**: Select the folder containing your `001.txt` / `001.pdf` files.
+   * **Source Files Directory**: Select the folder containing your `0008.pdf` / `001.txt` / `001.pdf` files.
 3. **Coding Configuration**:
    * **Coding Part (CSV Column Mapping)**: Select one of the four built-in codebook parts (each option displays a full summary of its coded variables):
      * `Part 1` — MMIWG Themes & Framing
