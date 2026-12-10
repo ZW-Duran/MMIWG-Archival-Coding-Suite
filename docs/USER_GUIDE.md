@@ -40,10 +40,9 @@ Download the executable for your operating system from the repository's **Releas
 ### First-Time OS Security Bypass (No Terminal Needed)
 Because these open-source tools are built for academic research without a paid Apple/Microsoft commercial signature:
 * **Windows**: If blue *Windows protected your PC* appears, click **More info** → **Run anyway**.
-* **macOS**: If *cannot be opened because Apple cannot check it* appears:
-  1. Hold the **Control key** and click the `.app` icon (or right-click).
-  2. Select **Open** from the menu.
-  3. Click **Open** in the confirmation dialog.
+* **macOS**: If macOS reports that the app cannot be opened or is from an unidentified developer:
+  * **macOS 15 (Sequoia) and newer**: Click **Done** on the popup, then open **System Settings → Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway** (enter your Mac password if prompted).
+  * **macOS 14 (Sonoma) and earlier**: Hold the **Control key** and click the `.app` icon (or right-click), select **Open** from the menu, then click **Open** in the confirmation dialog.
 
 ### Getting a Google Gemini API Key
 For the coding tools, you will need a Google Gemini API key:

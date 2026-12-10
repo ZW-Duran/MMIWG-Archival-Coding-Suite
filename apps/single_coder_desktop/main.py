@@ -21,10 +21,12 @@ from core.llm_client import (
     BACKEND_CLOUD,
     BACKEND_LOCAL,
     DEFAULT_LOCAL_URL,
+    extract_last_json_object,
     fetch_local_models,
     generate_coding_response,
 )
-from core.pdf_utils import read_source_file_content
+from core.macos_runtime import prepare_macos_runtime
+from core.pdf_utils import clean_path, read_source_file_content
 from core.prompts import ARTICLES_INGEST_PROMPT, BATCH_PROMPTS, PART_DESCRIPTIONS, WEB_PROMPTS
 
 MODEL_OPTIONS_PER_PART = {
@@ -51,6 +53,9 @@ def clean_and_parse_output(raw_text):
     if not raw_text:
         return ""
     try:
+        obj = extract_last_json_object(raw_text)
+        if obj is not None:
+            return json.dumps(obj, indent=2, ensure_ascii=False)
         clean_text = re.sub(r"```json\s*|\s*```", "", raw_text).strip()
         start_idx = clean_text.find("{")
         end_idx = clean_text.rfind("}")
@@ -381,16 +386,24 @@ def main(page: ft.Page):
     async def on_save_json(e):
         if not output_code_field.value:
             return
-        save_path = await save_json_picker.save_file(
-            dialog_title="Save Coding Output JSON",
-            file_name="coding_output.json",
-            allowed_extensions=["json"],
-        )
-        if save_path:
-            with open(save_path, "w", encoding="utf-8") as f:
-                f.write(output_code_field.value)
-            status_text.value = f"Saved JSON results to: {save_path}"
-            status_text.color = ft.Colors.GREEN_700
+        try:
+            save_path = await save_json_picker.save_file(
+                dialog_title="Save Coding Output JSON",
+                file_name="coding_output.json",
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["json"],
+                src_bytes=output_code_field.value.encode("utf-8"),
+            )
+            if save_path:
+                target_path = clean_path(save_path)
+                with open(target_path, "w", encoding="utf-8") as f:
+                    f.write(output_code_field.value)
+                status_text.value = f"Saved JSON results to: {target_path}"
+                status_text.color = ft.Colors.GREEN_700
+                page.update()
+        except Exception as err:
+            status_text.value = f"File dialog error: {err}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     save_json_btn = ft.OutlinedButton(
@@ -414,30 +427,34 @@ def main(page: ft.Page):
     file_picker = ft.FilePicker()
 
     async def on_pick_pdf(e):
-        files = await file_picker.pick_files(allow_multiple=False, allowed_extensions=["pdf"])
-        if files and len(files) > 0:
-            picked_path = files[0].path
-            if picked_path and picked_path.lower().endswith(".pdf"):
-                try:
-                    doc = fitz.open(picked_path)
-                    blocks_text = []
-                    for p in doc:
-                        for b in p.get_text("blocks"):
-                            if b[4].strip():
-                                blocks_text.append(b[4].strip())
-                    doc.close()
-                    extracted_text = "\n\n".join(blocks_text)
-                    if extracted_text.strip():
-                        article_text_input.value = extracted_text
-                        status_text.value = f"Loaded PDF text: {os.path.basename(picked_path)}"
-                        status_text.color = ft.Colors.GREEN_700
-                    else:
-                        status_text.value = f"Warning: No readable text found in PDF: {os.path.basename(picked_path)}"
-                        status_text.color = ft.Colors.ORANGE_700
-                except Exception as err:
-                    status_text.value = f"Failed to read PDF: {err}"
-                    status_text.color = ft.Colors.RED_700
-                page.update()
+        try:
+            files = await file_picker.pick_files(allow_multiple=False, allowed_extensions=["pdf"])
+            if files and len(files) > 0 and files[0].path:
+                picked_path = clean_path(files[0].path)
+                if picked_path and picked_path.lower().endswith(".pdf"):
+                    try:
+                        blocks_text = []
+                        with fitz.open(picked_path) as doc:
+                            for p in doc:
+                                for b in p.get_text("blocks"):
+                                    if b[4].strip():
+                                        blocks_text.append(b[4].strip())
+                        extracted_text = "\n\n".join(blocks_text)
+                        if extracted_text.strip():
+                            article_text_input.value = extracted_text
+                            status_text.value = f"Loaded PDF text: {os.path.basename(picked_path)}"
+                            status_text.color = ft.Colors.GREEN_700
+                        else:
+                            status_text.value = f"Warning: No readable text found in PDF: {os.path.basename(picked_path)}"
+                            status_text.color = ft.Colors.ORANGE_700
+                    except Exception as err:
+                        status_text.value = f"Failed to read PDF: {err}"
+                        status_text.color = ft.Colors.RED_700
+                    page.update()
+        except Exception as err:
+            status_text.value = f"File dialog error: {err}"
+            status_text.color = ft.Colors.RED_700
+            page.update()
 
     btn_pick_pdf = ft.Button(
         content="Upload/Select Local PDF File",
@@ -469,31 +486,36 @@ def main(page: ft.Page):
     )
 
     async def on_load_prompt(e):
-        files = await prompt_picker.pick_files(
-            dialog_title="Select Custom Prompt (.txt)",
-            allow_multiple=False,
-            allowed_extensions=["txt"],
-        )
-        if files and files[0].path:
-            picked = files[0].path
-            try:
-                content = read_source_file_content(picked).strip()
-            except Exception as err:
-                status_text.value = f"Failed to read prompt file: {err}"
-                status_text.color = ft.Colors.RED_700
+        try:
+            files = await prompt_picker.pick_files(
+                dialog_title="Select Custom Prompt (.txt)",
+                allow_multiple=False,
+                allowed_extensions=["txt"],
+            )
+            if files and files[0].path:
+                picked = clean_path(files[0].path)
+                try:
+                    content = read_source_file_content(picked).strip()
+                except Exception as err:
+                    status_text.value = f"Failed to read prompt file: {err}"
+                    status_text.color = ft.Colors.RED_700
+                    page.update()
+                    return
+                if not content:
+                    status_text.value = "Error: Selected prompt .txt file is empty."
+                    status_text.color = ft.Colors.RED_700
+                    page.update()
+                    return
+                state["custom_prompt"] = content
+                state["custom_prompt_name"] = os.path.basename(picked)
+                prompt_status_text.value = f"Prompt Source: Custom ({state['custom_prompt_name']}, {len(content)} chars)"
+                prompt_status_text.color = ft.Colors.BLUE_700
+                clear_prompt_btn.visible = True
+                evidence_checkbox.disabled = True
                 page.update()
-                return
-            if not content:
-                status_text.value = "Error: Selected prompt .txt file is empty."
-                status_text.color = ft.Colors.RED_700
-                page.update()
-                return
-            state["custom_prompt"] = content
-            state["custom_prompt_name"] = os.path.basename(picked)
-            prompt_status_text.value = f"Prompt Source: Custom ({state['custom_prompt_name']}, {len(content)} chars)"
-            prompt_status_text.color = ft.Colors.BLUE_700
-            clear_prompt_btn.visible = True
-            evidence_checkbox.disabled = True
+        except Exception as err:
+            status_text.value = f"File dialog error: {err}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     load_prompt_btn = ft.OutlinedButton(
@@ -708,4 +730,5 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
+    prepare_macos_runtime()
     ft.run(main)

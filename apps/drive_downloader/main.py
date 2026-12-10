@@ -19,10 +19,16 @@ import flet as ft
 import requests
 
 try:
-    from core.pdf_utils import clean_path
+    from core.macos_runtime import prepare_macos_runtime
+except ImportError:
+    def prepare_macos_runtime() -> None:
+        return None
+
+try:
+    from core.pdf_utils import clean_path, is_probable_header_row, read_csv_rows_safe
 except ImportError:
     def clean_path(raw_path: str) -> str:
-        """Clean quotes, whitespace, and PowerShell `&` prefixes from pasted file paths."""
+        """Clean quotes, whitespace, tilde, and PowerShell `&` prefixes from pasted file paths."""
         if not raw_path:
             return ""
         p = raw_path.strip()
@@ -30,7 +36,29 @@ except ImportError:
             p = p[1:].strip()
         while len(p) >= 2 and ((p[0] == '"' and p[-1] == '"') or (p[0] == "'" and p[-1] == "'")):
             p = p[1:-1].strip()
-        return os.path.normpath(p)
+        if not p:
+            return ""
+        return os.path.normpath(os.path.expanduser(p))
+
+    def read_csv_rows_safe(csv_path: str) -> list[list[str]]:
+        for enc in ("utf-8-sig", "utf-8", "gbk", "latin-1"):
+            try:
+                with open(csv_path, mode="r", encoding=enc, newline="") as f:
+                    return list(csv.reader(f))
+            except UnicodeDecodeError:
+                continue
+        with open(csv_path, mode="r", encoding="utf-8", errors="ignore", newline="") as f:
+            return list(csv.reader(f))
+
+    def is_probable_header_row(row: list[str]) -> bool:
+        if not row:
+            return False
+        norm = [str(c).lstrip("\ufeff").strip().lower() for c in row]
+        if "author last name" in norm or "newspaper/publisher" in norm:
+            return True
+        if len(norm) >= 2 and norm[0] in ("article title", "articles title") and "author" in norm[1]:
+            return True
+        return False
 
 
 HEADERS = {
@@ -54,27 +82,53 @@ def col_to_index(col_str: str) -> int:
 
 
 def download_file_from_google_drive(drive_url: str, save_path: str):
-    match = re.search(r"/d/([^/]+)", drive_url)
+    match = re.search(r"/d/([a-zA-Z0-9_-]+)", drive_url or "") or re.search(
+        r"[?&]id=([a-zA-Z0-9_-]+)", drive_url or ""
+    )
     if not match:
         return False, "Invalid Google Drive URL format"
 
     file_id = match.group(1)
-    download_url = f"https://docs.google.com/uc?export=download&id={file_id}"
+    primary_url = f"https://docs.google.com/uc?export=download&id={file_id}"
+    confirm_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    part_path = f"{save_path}.part"
 
+    session = requests.Session()
     try:
-        with requests.get(download_url, headers=HEADERS, stream=True, timeout=30) as r:
+        r = session.get(primary_url, headers=HEADERS, stream=True, timeout=30)
+        if r.status_code == 200 and "text/html" in (r.headers.get("Content-Type", "") or "").lower():
+            r.close()
+            r = session.get(confirm_url, headers=HEADERS, stream=True, timeout=30)
+
+        try:
             if r.status_code == 200:
-                with open(save_path, "wb") as f:
+                content_type = (r.headers.get("Content-Type", "") or "").lower()
+                if "text/html" in content_type:
+                    return (
+                        False,
+                        "Received HTML page instead of file (ensure Google Drive link sharing is 'Anyone with the link')",
+                    )
+                with open(part_path, "wb") as f:
                     for chunk in r.iter_content(chunk_size=8192):
                         if chunk:
                             f.write(chunk)
+                os.replace(part_path, save_path)
                 return True, "Success"
             elif r.status_code == 403:
                 return False, "403 Forbidden (Traffic limit reached)"
             else:
                 return False, f"HTTP {r.status_code}"
+        finally:
+            r.close()
     except Exception as e:
         return False, str(e)
+    finally:
+        session.close()
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
 
 
 def main(page: ft.Page):
@@ -111,21 +165,31 @@ def main(page: ft.Page):
     out_picker = ft.FilePicker()
 
     async def on_browse_csv(e):
-        files = await csv_picker.pick_files(
-            dialog_title="Select CSV File",
-            allow_multiple=False,
-            allowed_extensions=["csv"],
-        )
-        if files and files[0].path:
-            csv_input.value = clean_path(files[0].path)
+        try:
+            files = await csv_picker.pick_files(
+                dialog_title="Select CSV File",
+                allow_multiple=False,
+                allowed_extensions=["csv"],
+            )
+            if files and files[0].path:
+                csv_input.value = clean_path(files[0].path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     async def on_browse_out(e):
-        path = await out_picker.get_directory_path(
-            dialog_title="Select Output Directory",
-        )
-        if path:
-            out_input.value = clean_path(path)
+        try:
+            path = await out_picker.get_directory_path(
+                dialog_title="Select Output Directory",
+            )
+            if path:
+                out_input.value = clean_path(path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     browse_csv_btn = ft.OutlinedButton(
@@ -261,12 +325,7 @@ def main(page: ft.Page):
 
         def worker():
             try:
-                try:
-                    with open(csv_path, mode="r", encoding="utf-8") as f:
-                        rows = list(csv.reader(f))
-                except UnicodeDecodeError:
-                    with open(csv_path, mode="r", encoding="gbk", errors="ignore") as f:
-                        rows = list(csv.reader(f))
+                rows = read_csv_rows_safe(csv_path)
 
                 total_rows = len(rows)
                 required_cols = max(check_idx, link_idx) + 1
@@ -291,7 +350,7 @@ def main(page: ft.Page):
                     if not row or "".join(row).strip() == "":
                         continue
 
-                    if "Author Last Name" in row or "Newspaper/Publisher" in row:
+                    if is_probable_header_row(row):
                         continue
 
                     if len(row) < required_cols:
@@ -434,4 +493,5 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
+    prepare_macos_runtime()
     ft.run(main)

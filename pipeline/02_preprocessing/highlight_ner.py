@@ -28,12 +28,31 @@ def worker_task(file_path):
             text = page.get_text()
             if not text.strip(): continue
             spacy_doc = nlp(text)
+            seen_entities = set()
+            seen_rects = set()
             for ent in spacy_doc.ents:
                 if ent.label_ in ["GPE", "LOC", "PERSON"]:
+                    ent_text = ent.text.strip()
+                    if not ent_text:
+                        continue
+                    ent_key = (ent.label_, ent_text)
+                    if ent_key in seen_entities:
+                        continue
+                    seen_entities.add(ent_key)
                     color = (0, 1, 0) if ent.label_ in ["GPE", "LOC"] else (1, 1, 0)
-                    insts = page.search_for(ent.text, quads=False)
+                    insts = page.search_for(ent_text, quads=False)
                     for inst in insts:
-                        if page.get_textbox(inst).strip() == ent.text:
+                        if page.get_textbox(inst).strip() == ent_text:
+                            rect_key = (
+                                round(float(inst.x0), 2),
+                                round(float(inst.y0), 2),
+                                round(float(inst.x1), 2),
+                                round(float(inst.y1), 2),
+                                ent.label_,
+                            )
+                            if rect_key in seen_rects:
+                                continue
+                            seen_rects.add(rect_key)
                             annot = page.add_highlight_annot(inst)
                             annot.set_colors(stroke=color)
                             annot.update()

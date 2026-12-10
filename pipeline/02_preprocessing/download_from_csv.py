@@ -42,29 +42,74 @@ def prompt_input(prompt_text: str, default_val: str, validator=None):
 
 def download_file_from_google_drive(drive_url: str, save_path: str):
     """Streams and downloads a file via the Google Drive open export endpoint."""
-    # Extract the File ID from the Drive link
-    match = re.search(r'/d/([^/]+)', drive_url)
+    match = re.search(r"/d/([a-zA-Z0-9_-]+)", drive_url or "") or re.search(
+        r"[?&]id=([a-zA-Z0-9_-]+)", drive_url or ""
+    )
     if not match:
         return False, "Unsupported Google Drive URL format"
-    
+
     file_id = match.group(1)
-    download_url = f"https://docs.google.com/uc?export=download&id={file_id}"
-    
+    primary_url = f"https://docs.google.com/uc?export=download&id={file_id}"
+    confirm_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    part_path = f"{save_path}.part"
+
+    session = requests.Session()
     try:
-        # Use stream=True to avoid filling memory when downloading large files
-        with requests.get(download_url, headers=HEADERS, stream=True, timeout=30) as r:
+        r = session.get(primary_url, headers=HEADERS, stream=True, timeout=30)
+        if r.status_code == 200 and "text/html" in (r.headers.get("Content-Type", "") or "").lower():
+            r.close()
+            r = session.get(confirm_url, headers=HEADERS, stream=True, timeout=30)
+
+        try:
             if r.status_code == 200:
-                with open(save_path, 'wb') as f:
+                content_type = (r.headers.get("Content-Type", "") or "").lower()
+                if "text/html" in content_type:
+                    return (
+                        False,
+                        "Received HTML page instead of file (ensure Google Drive link sharing is 'Anyone with the link')",
+                    )
+                with open(part_path, "wb") as f:
                     for chunk in r.iter_content(chunk_size=8192):
                         if chunk:
                             f.write(chunk)
+                os.replace(part_path, save_path)
                 return True, "Success"
             elif r.status_code == 403:
                 return False, "403 Forbidden (Google Drive rate limit reached; please retry later)"
             else:
                 return False, f"HTTP status code: {r.status_code}"
+        finally:
+            r.close()
     except Exception as e:
         return False, str(e)
+    finally:
+        session.close()
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+
+
+def _read_csv_rows(csv_path: str) -> list[list[str]]:
+    for enc in ("utf-8-sig", "utf-8", "gbk", "latin-1"):
+        try:
+            with open(csv_path, mode="r", encoding=enc, newline="") as f:
+                return list(csv.reader(f))
+        except UnicodeDecodeError:
+            continue
+    with open(csv_path, mode="r", encoding="utf-8", errors="ignore", newline="") as f:
+        return list(csv.reader(f))
+
+
+def _is_header_row(row: list[str]) -> bool:
+    norm = [str(c).lstrip("\ufeff").strip().lower() for c in row]
+    if "author last name" in norm or "newspaper/publisher" in norm:
+        return True
+    if len(norm) >= 2 and norm[0] in ("article title", "articles title") and "author" in norm[1]:
+        return True
+    return False
+
 
 # --- 2. Main Batch Processing Pipeline ---
 def main():
@@ -116,8 +161,7 @@ def main():
     skip_count = 0
     fail_count = 0
 
-    with open(CSV_PATH, mode='r', encoding='utf-8') as f:
-        rows = list(csv.reader(f))
+    rows = _read_csv_rows(CSV_PATH)
 
     required_min_cols = max(check_col_idx, link_col_idx) + 1
 
@@ -132,7 +176,7 @@ def main():
             continue
 
         # Identify and skip header rows
-        if "Author Last Name" in row or "Newspaper/Publisher" in row:
+        if _is_header_row(row):
             print(f"📋 Row [{idx}]: Header row detected, skipped.")
             continue
 

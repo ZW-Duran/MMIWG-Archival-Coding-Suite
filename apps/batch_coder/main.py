@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -25,6 +26,7 @@ from core.article_splitter import (
     extract_deterministic_metadata,
     find_csv_header_row,
     load_or_init_target_csv,
+    read_csv_rows,
     split_pdf_to_temp,
     write_article_row_a_to_n,
 )
@@ -32,9 +34,11 @@ from core.llm_client import (
     BACKEND_CLOUD,
     BACKEND_LOCAL,
     DEFAULT_LOCAL_URL,
+    extract_last_json_object,
     fetch_local_models,
     generate_coding_response,
 )
+from core.macos_runtime import prepare_macos_runtime
 from core.pdf_utils import clean_path, read_source_file_content
 from core.prompts import ARTICLES_INGEST_PROMPT, BATCH_PROMPTS as PROMPTS, PART_DESCRIPTIONS
 from core.schema_coder import apply_schema_to_row, load_coding_schema
@@ -128,35 +132,32 @@ def analyze_text_with_llm(
         if not raw_response:
             return None
 
-        clean_text = re.sub(r"```json\s*|\s*```", "", raw_response).strip()
-        start_idx = clean_text.find("{")
-        end_idx = clean_text.rfind("}")
-
-        if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
-            json_str = clean_text[start_idx : end_idx + 1]
-            return json.loads(json_str)
-        return None
+        parsed = extract_last_json_object(raw_response)
+        if parsed is not None:
+            return parsed
     except Exception:
-        try:
-            if "mmiwg_mentioned" in system_instruction:
-                fallback = {}
-                keys = [
-                    "mmiwg_mentioned",
-                    "mmiwg_movement",
-                    "specific_case",
-                    "multiple_cases",
-                    "legal_protection",
-                    "family_friends_referenced",
-                    "details_victim_life",
-                    "details_perpetrator",
-                ]
-                for k in keys:
-                    m = re.search(rf'"{k}"\s*:\s*([01])', raw_response, re.IGNORECASE)
-                    fallback[k] = int(m.group(1)) if m else 0
-                return fallback
-        except Exception:
-            pass
-        return None
+        pass
+
+    try:
+        if raw_response and "mmiwg_mentioned" in system_instruction:
+            fallback = {}
+            keys = [
+                "mmiwg_mentioned",
+                "mmiwg_movement",
+                "specific_case",
+                "multiple_cases",
+                "legal_protection",
+                "family_friends_referenced",
+                "details_victim_life",
+                "details_perpetrator",
+            ]
+            for k in keys:
+                m = re.search(rf'"{k}"\s*:\s*([01])', raw_response, re.IGNORECASE)
+                fallback[k] = int(m.group(1)) if m else 0
+            return fallback
+    except Exception:
+        pass
+    return None
 
 
 def process_single_row(task):
@@ -295,27 +296,38 @@ def parse_ingest_response(raw_response: str) -> tuple[bool | None, dict | None]:
     if not raw_response or not raw_response.strip():
         return None, None
 
+    data = extract_last_json_object(raw_response)
+    if isinstance(data, dict):
+        status = str(data.get("status", "")).strip().lower()
+        if status == "irrelevant":
+            return False, None
+        if status == "relevant" or data.get("article_title") is not None:
+            return True, data
+
     clean_text = re.sub(r"```json\s*|\s*```", "", raw_response).strip()
-    start_idx = clean_text.find("{")
-    end_idx = clean_text.rfind("}")
-
-    if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
-        json_str = clean_text[start_idx : end_idx + 1]
-        try:
-            data = json.loads(json_str)
-            if isinstance(data, dict):
-                status = str(data.get("status", "")).strip().lower()
-                if status == "irrelevant":
-                    return False, None
-                if status == "relevant" or data.get("article_title") is not None:
-                    return True, data
-        except Exception:
-            pass
-
     if re.search(r'"status"\s*:\s*"irrelevant"|\birrelevant\b', clean_text, re.I):
         return False, None
 
     return None, None
+
+
+def _write_csv_atomic(csv_path: str, rows: list[list]) -> None:
+    """Write CSV rows atomically via temporary file in the target directory."""
+    abs_path = os.path.abspath(csv_path)
+    parent_dir = os.path.dirname(abs_path) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".csv", dir=parent_dir)
+    try:
+        with os.fdopen(fd, mode="w", encoding="utf-8", newline="") as f_write:
+            csv.writer(f_write, quoting=csv.QUOTE_MINIMAL).writerows(rows)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def process_ingest_slice(task):
@@ -477,42 +489,77 @@ def main(page: ft.Page):
     ingest_pdf_picker = ft.FilePicker()
     ingest_folder_picker = ft.FilePicker()
     ingest_csv_picker = ft.FilePicker()
+    ingest_csv_dir_picker = ft.FilePicker()
     ingest_rel_dir_picker = ft.FilePicker()
 
     async def on_pick_ingest_pdf(e):
-        files = await ingest_pdf_picker.pick_files(
-            dialog_title="Select Multi-Document PDF",
-            allow_multiple=False,
-            allowed_extensions=["pdf"],
-        )
-        if files and files[0].path:
-            ingest_pdf_input.value = clean_path(files[0].path)
+        try:
+            files = await ingest_pdf_picker.pick_files(
+                dialog_title="Select Multi-Document PDF",
+                allow_multiple=False,
+                allowed_extensions=["pdf"],
+            )
+            if files and files[0].path:
+                ingest_pdf_input.value = clean_path(files[0].path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     async def on_pick_ingest_folder(e):
-        path = await ingest_folder_picker.get_directory_path(
-            dialog_title="Select Folder Containing OCRed PDFs",
-        )
-        if path:
-            ingest_pdf_input.value = clean_path(path)
+        try:
+            path = await ingest_folder_picker.get_directory_path(
+                dialog_title="Select Folder Containing OCRed PDFs",
+            )
+            if path:
+                ingest_pdf_input.value = clean_path(path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     async def on_browse_ingest_csv(e):
-        files = await ingest_csv_picker.pick_files(
-            dialog_title="Select Target CSV to Amend",
-            allow_multiple=False,
-            allowed_extensions=["csv"],
-        )
-        if files and files[0].path:
-            ingest_csv_input.value = clean_path(files[0].path)
+        try:
+            files = await ingest_csv_picker.pick_files(
+                dialog_title="Select Target CSV to Amend",
+                allow_multiple=False,
+                allowed_extensions=["csv"],
+            )
+            if files and files[0].path:
+                ingest_csv_input.value = clean_path(files[0].path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
+            page.update()
+
+    async def on_browse_ingest_csv_dir(e):
+        try:
+            folder = await ingest_csv_dir_picker.get_directory_path(
+                dialog_title="Select Folder for Target CSV",
+            )
+            if folder:
+                base_name = os.path.basename(clean_path(ingest_csv_input.value or "")) or "list.csv"
+                ingest_csv_input.value = clean_path(os.path.join(folder, base_name))
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     async def on_browse_ingest_rel_dir(e):
-        path = await ingest_rel_dir_picker.get_directory_path(
-            dialog_title="Select Relevant PDFs Output Folder",
-        )
-        if path:
-            ingest_rel_dir_input.value = clean_path(path)
+        try:
+            path = await ingest_rel_dir_picker.get_directory_path(
+                dialog_title="Select Relevant PDFs Output Folder",
+            )
+            if path:
+                ingest_rel_dir_input.value = clean_path(path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     btn_pick_ingest_pdf = ft.OutlinedButton(
@@ -526,9 +573,14 @@ def main(page: ft.Page):
         on_click=on_pick_ingest_folder,
     )
     btn_browse_ingest_csv = ft.OutlinedButton(
-        content="Browse",
+        content="Pick CSV",
         icon=ft.Icons.FILE_OPEN,
         on_click=on_browse_ingest_csv,
+    )
+    btn_browse_ingest_csv_dir = ft.OutlinedButton(
+        content="Pick Folder",
+        icon=ft.Icons.CREATE_NEW_FOLDER,
+        on_click=on_browse_ingest_csv_dir,
     )
     btn_browse_ingest_rel = ft.OutlinedButton(
         content="Browse",
@@ -558,34 +610,64 @@ def main(page: ft.Page):
 
     csv_picker = ft.FilePicker()
     out_csv_picker = ft.FilePicker()
+    out_csv_dir_picker = ft.FilePicker()
     dir_picker = ft.FilePicker()
 
     async def on_browse_csv(e):
-        files = await csv_picker.pick_files(
-            dialog_title="Select Input CSV",
-            allow_multiple=False,
-            allowed_extensions=["csv"],
-        )
-        if files and files[0].path:
-            csv_input.value = clean_path(files[0].path)
+        try:
+            files = await csv_picker.pick_files(
+                dialog_title="Select Input CSV",
+                allow_multiple=False,
+                allowed_extensions=["csv"],
+            )
+            if files and files[0].path:
+                csv_input.value = clean_path(files[0].path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     async def on_browse_out_csv(e):
-        path = await out_csv_picker.save_file(
-            dialog_title="Select Output CSV",
-            file_name="list_coded.csv",
-            allowed_extensions=["csv"],
-        )
-        if path:
-            out_csv_input.value = clean_path(path)
+        try:
+            files = await out_csv_picker.pick_files(
+                dialog_title="Select Existing Output CSV",
+                allow_multiple=False,
+                allowed_extensions=["csv"],
+            )
+            if files and files[0].path:
+                out_csv_input.value = clean_path(files[0].path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
+            page.update()
+
+    async def on_browse_out_csv_dir(e):
+        try:
+            folder = await out_csv_dir_picker.get_directory_path(
+                dialog_title="Select Folder for Output CSV",
+            )
+            if folder:
+                base_name = os.path.basename(clean_path(out_csv_input.value or "")) or "list_coded.csv"
+                out_csv_input.value = clean_path(os.path.join(folder, base_name))
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     async def on_browse_dir(e):
-        path = await dir_picker.get_directory_path(
-            dialog_title="Select OCR Source Folder",
-        )
-        if path:
-            ocred_dir_input.value = clean_path(path)
+        try:
+            path = await dir_picker.get_directory_path(
+                dialog_title="Select OCR Source Folder",
+            )
+            if path:
+                ocred_dir_input.value = clean_path(path)
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     browse_csv_btn = ft.OutlinedButton(
@@ -594,9 +676,14 @@ def main(page: ft.Page):
         on_click=on_browse_csv,
     )
     browse_out_csv_btn = ft.OutlinedButton(
-        content="Browse",
-        icon=ft.Icons.SAVE_AS,
+        content="Pick CSV",
+        icon=ft.Icons.FILE_OPEN,
         on_click=on_browse_out_csv,
+    )
+    browse_out_csv_dir_btn = ft.OutlinedButton(
+        content="Pick Folder",
+        icon=ft.Icons.CREATE_NEW_FOLDER,
+        on_click=on_browse_out_csv_dir,
     )
     browse_dir_btn = ft.OutlinedButton(
         content="Browse",
@@ -654,30 +741,35 @@ def main(page: ft.Page):
     )
 
     async def on_load_prompt(e):
-        files = await prompt_picker.pick_files(
-            dialog_title="Select Custom Prompt (.txt)",
-            allow_multiple=False,
-            allowed_extensions=["txt"],
-        )
-        if files and files[0].path:
-            picked = files[0].path
-            try:
-                content = read_source_file_content(picked).strip()
-            except Exception as ex:
-                status_text.value = f"❌ Failed to read prompt file: {ex}"
-                status_text.color = ft.Colors.RED_700
+        try:
+            files = await prompt_picker.pick_files(
+                dialog_title="Select Custom Prompt (.txt)",
+                allow_multiple=False,
+                allowed_extensions=["txt"],
+            )
+            if files and files[0].path:
+                picked = clean_path(files[0].path)
+                try:
+                    content = read_source_file_content(picked).strip()
+                except Exception as ex:
+                    status_text.value = f"❌ Failed to read prompt file: {ex}"
+                    status_text.color = ft.Colors.RED_700
+                    page.update()
+                    return
+                if not content:
+                    status_text.value = "❌ Selected prompt .txt file is empty."
+                    status_text.color = ft.Colors.RED_700
+                    page.update()
+                    return
+                state["custom_prompt"] = content
+                state["custom_prompt_name"] = os.path.basename(picked)
+                prompt_status_text.value = f"Prompt Source: Custom ({state['custom_prompt_name']}, {len(content)} chars)"
+                prompt_status_text.color = ft.Colors.BLUE_700
+                clear_prompt_btn.visible = True
                 page.update()
-                return
-            if not content:
-                status_text.value = "❌ Selected prompt .txt file is empty."
-                status_text.color = ft.Colors.RED_700
-                page.update()
-                return
-            state["custom_prompt"] = content
-            state["custom_prompt_name"] = os.path.basename(picked)
-            prompt_status_text.value = f"Prompt Source: Custom ({state['custom_prompt_name']}, {len(content)} chars)"
-            prompt_status_text.color = ft.Colors.BLUE_700
-            clear_prompt_btn.visible = True
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     load_prompt_btn = ft.OutlinedButton(
@@ -709,38 +801,43 @@ def main(page: ft.Page):
     )
 
     async def on_load_schema(e):
-        files = await schema_picker.pick_files(
-            dialog_title="Select Batch Coding Schema (.json / .yaml / .yml)",
-            allow_multiple=False,
-            allowed_extensions=["json", "yaml", "yml"],
-        )
-        if files and files[0].path:
-            picked = files[0].path
-            try:
-                schema = load_coding_schema(picked)
-            except Exception as ex:
-                status_text.value = f"❌ Invalid schema file: {ex}"
-                status_text.color = ft.Colors.RED_700
-                page.update()
-                return
-
-            state["custom_schema"] = schema
-            cols_count = len(schema["mappings"])
-            prompt_note = schema["prompt_source"] or "use external .txt"
-            schema_status_text.value = (
-                f"Schema: {schema['name']} ({cols_count} col(s) mapped | prompt: {prompt_note})"
+        try:
+            files = await schema_picker.pick_files(
+                dialog_title="Select Batch Coding Schema (.json / .yaml / .yml)",
+                allow_multiple=False,
+                allowed_extensions=["json", "yaml", "yml"],
             )
-            schema_status_text.color = ft.Colors.BLUE_700
-            clear_schema_btn.visible = True
-            task_dropdown.disabled = True
+            if files and files[0].path:
+                picked = clean_path(files[0].path)
+                try:
+                    schema = load_coding_schema(picked)
+                except Exception as ex:
+                    status_text.value = f"❌ Invalid schema file: {ex}"
+                    status_text.color = ft.Colors.RED_700
+                    page.update()
+                    return
 
-            if schema.get("model"):
-                m_val = schema["model"]
-                existing = [opt.key for opt in model_dropdown.options]
-                if m_val not in existing:
-                    model_dropdown.options.append(ft.dropdown.Option(m_val))
-                model_dropdown.value = m_val
+                state["custom_schema"] = schema
+                cols_count = len(schema["mappings"])
+                prompt_note = schema["prompt_source"] or "use external .txt"
+                schema_status_text.value = (
+                    f"Schema: {schema['name']} ({cols_count} col(s) mapped | prompt: {prompt_note})"
+                )
+                schema_status_text.color = ft.Colors.BLUE_700
+                clear_schema_btn.visible = True
+                task_dropdown.disabled = True
 
+                if schema.get("model"):
+                    m_val = schema["model"]
+                    existing = [opt.key for opt in model_dropdown.options]
+                    if m_val not in existing:
+                        model_dropdown.options.append(ft.dropdown.Option(m_val))
+                    model_dropdown.value = m_val
+
+                page.update()
+        except Exception as ex:
+            status_text.value = f"❌ File dialog error: {ex}"
+            status_text.color = ft.Colors.RED_700
             page.update()
 
     load_schema_btn = ft.OutlinedButton(
@@ -900,12 +997,14 @@ def main(page: ft.Page):
         btn_pick_ingest_pdf.disabled = is_running
         btn_pick_ingest_folder.disabled = is_running
         btn_browse_ingest_csv.disabled = is_running
+        btn_browse_ingest_csv_dir.disabled = is_running
         btn_browse_ingest_rel.disabled = is_running
         csv_input.disabled = is_running
         out_csv_input.disabled = is_running
         ocred_dir_input.disabled = is_running
         browse_csv_btn.disabled = is_running
         browse_out_csv_btn.disabled = is_running
+        browse_out_csv_dir_btn.disabled = is_running
         browse_dir_btn.disabled = is_running
         task_dropdown.disabled = is_running or (state["custom_schema"] is not None)
         backend_dropdown.disabled = is_running
@@ -1073,6 +1172,7 @@ def main(page: ft.Page):
                 relevant_count = 0
                 irrelevant_count = 0
                 error_count = 0
+                cancelled_logged = False
                 workers = 1 if backend == BACKEND_LOCAL else 2
 
                 with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -1088,9 +1188,7 @@ def main(page: ft.Page):
                             shutil.copy2(slice_path, dest_pdf_path)
 
                             write_article_row_a_to_n(rows, write_idx, values_a_to_n)
-                            os.makedirs(os.path.dirname(os.path.abspath(csv_p)), exist_ok=True)
-                            with open(csv_p, mode="w", encoding="utf-8", newline="") as f_write:
-                                csv.writer(f_write, quoting=csv.QUOTE_MINIMAL).writerows(rows)
+                            _write_csv_atomic(csv_p, rows)
 
                             append_log(
                                 f"✅ Slice [{slice_idx}/{total_slices}] RELEVANT -> Row {csv_row_num} ({dest_pdf_name}) | {info[:60]}"
@@ -1099,6 +1197,10 @@ def main(page: ft.Page):
                         elif outcome == "irrelevant":
                             irrelevant_count += 1
                             append_log(info)
+                        elif outcome == "cancelled":
+                            if not cancelled_logged:
+                                append_log(info)
+                                cancelled_logged = True
                         else:
                             error_count += 1
                             append_log(info)
@@ -1156,6 +1258,12 @@ def main(page: ft.Page):
             page.update()
             return
 
+        if not out_csv_p:
+            status_text.value = "❌ Error: Please provide an Output CSV Path."
+            status_text.color = ft.Colors.RED_700
+            page.update()
+            return
+
         custom_prompt_val = state["custom_prompt"]
         custom_prompt_name = state["custom_prompt_name"]
         custom_schema_val = state["custom_schema"]
@@ -1195,13 +1303,12 @@ def main(page: ft.Page):
                 append_log(f"📂 Source Folder: {ocred_dir_p} (4/3-digit match, TXT preferred over PDF)")
                 append_log(f"📍 Start Row Index: {start_r_val}")
 
-                source_csv = out_csv_p if os.path.exists(out_csv_p) else csv_p
-                try:
-                    with open(source_csv, mode="r", encoding="utf-8", newline="") as f:
-                        rows = list(csv.reader(f))
-                except UnicodeDecodeError:
-                    with open(source_csv, mode="r", encoding="gbk", errors="ignore", newline="") as f:
-                        rows = list(csv.reader(f))
+                source_csv = (
+                    out_csv_p
+                    if (os.path.isfile(out_csv_p) and os.path.getsize(out_csv_p) > 0)
+                    else csv_p
+                )
+                rows = read_csv_rows(source_csv)
 
                 header_row_1based = find_csv_header_row(rows) + 1
                 todo_tasks = []
@@ -1236,7 +1343,7 @@ def main(page: ft.Page):
                         todo_tasks.append(
                             (
                                 idx,
-                                row,
+                                list(row),
                                 part,
                                 model_name,
                                 ocred_dir_p,
@@ -1268,10 +1375,9 @@ def main(page: ft.Page):
                     for idx, updated_row, is_ok, msg in results:
                         completed_count += 1
                         if is_ok:
+                            rows[idx - 1] = updated_row
                             success_count += 1
-                            with open(out_csv_p, mode="w", encoding="utf-8", newline="") as f_write:
-                                writer = csv.writer(f_write, quoting=csv.QUOTE_MINIMAL)
-                                writer.writerows(rows)
+                            _write_csv_atomic(out_csv_p, rows)
 
                         progress_bar.value = completed_count / total_tasks
                         status_text.value = f"Processing: {completed_count}/{total_tasks} rows..."
@@ -1378,7 +1484,7 @@ def main(page: ft.Page):
                 [
                     ft.Text("1. Multi-PDF Input, Target CSV & Metadata (Columns A–N)", size=15, weight=ft.FontWeight.BOLD),
                     ft.Row([ingest_pdf_input, btn_pick_ingest_pdf, btn_pick_ingest_folder]),
-                    ft.Row([ingest_csv_input, btn_browse_ingest_csv]),
+                    ft.Row([ingest_csv_input, btn_browse_ingest_csv, btn_browse_ingest_csv_dir]),
                     ft.Row([ingest_rel_dir_input, btn_browse_ingest_rel]),
                     ft.Row(
                         [publisher_input, doc_type_input, news_source_input, pub_location_input],
@@ -1401,7 +1507,7 @@ def main(page: ft.Page):
                 [
                     ft.Text("1. File & Directory Paths", size=15, weight=ft.FontWeight.BOLD),
                     ft.Row([csv_input, browse_csv_btn]),
-                    ft.Row([out_csv_input, browse_out_csv_btn]),
+                    ft.Row([out_csv_input, browse_out_csv_btn, browse_out_csv_dir_btn]),
                     ft.Row([ocred_dir_input, browse_dir_btn]),
                 ],
                 spacing=10,
@@ -1448,7 +1554,14 @@ def main(page: ft.Page):
             part = task_dropdown.value or "Part 1"
             allowed = MODEL_OPTIONS_PER_PART.get(part, [])
             model_dropdown.options = [ft.dropdown.Option(m) for m in allowed]
-            model_dropdown.value = DEFAULT_MODEL_PER_PART.get(part, allowed[0] if allowed else "")
+            schema = state["custom_schema"]
+            if schema and schema.get("model"):
+                m_val = schema["model"]
+                if m_val not in allowed:
+                    model_dropdown.options.append(ft.dropdown.Option(m_val))
+                model_dropdown.value = m_val
+            else:
+                model_dropdown.value = DEFAULT_MODEL_PER_PART.get(part, allowed[0] if allowed else "")
 
         page.update()
 
@@ -1541,4 +1654,5 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
+    prepare_macos_runtime()
     ft.run(main)

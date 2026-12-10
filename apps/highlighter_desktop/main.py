@@ -20,8 +20,9 @@ import time
 import pymupdf as fitz  # PyMuPDF
 import flet as ft
 
+from core.macos_runtime import prepare_macos_runtime
 from core.ner_highlighter import highlight_pdf_entities
-from core.pdf_utils import extract_newsbank_metadata
+from core.pdf_utils import clean_path, extract_newsbank_metadata
 
 try:
     from apps.highlighter_desktop.model_manager import (
@@ -128,15 +129,20 @@ def main(page: ft.Page):
     folder_picker = ft.FilePicker()
 
     async def on_change_dir(e):
-        path = await folder_picker.get_directory_path(
-            dialog_title="Select Folder to Store spaCy Models"
-        )
-        if path:
-            state["models_dir"] = Path(path)
-            save_models_dir(state["models_dir"])
-            state["nlp"] = None
-            state["loaded_model_name"] = None
-            refresh_model_status()
+        try:
+            path = await folder_picker.get_directory_path(
+                dialog_title="Select Folder to Store spaCy Models"
+            )
+            if path:
+                state["models_dir"] = Path(clean_path(path))
+                save_models_dir(state["models_dir"])
+                state["nlp"] = None
+                state["loaded_model_name"] = None
+                refresh_model_status()
+        except Exception as ex:
+            model_status_text.value = f"File dialog error: {ex}"
+            model_status_text.color = ft.Colors.RED_700
+            page.update()
 
     change_dir_btn.on_click = on_change_dir
 
@@ -238,15 +244,20 @@ def main(page: ft.Page):
     pdf_picker = ft.FilePicker()
 
     async def on_select_pdf(e):
-        files = await pdf_picker.pick_files(
-            allow_multiple=False,
-            allowed_extensions=["pdf"],
-            dialog_title="Select PDF to Highlight",
-        )
-        if files:
-            state["pdf_path"] = files[0].path
-            selected_pdf_text.value = f"Selected: {files[0].name} ({state['pdf_path']})"
-            selected_pdf_text.color = ft.Colors.ON_SURFACE
+        try:
+            files = await pdf_picker.pick_files(
+                allow_multiple=False,
+                allowed_extensions=["pdf"],
+                dialog_title="Select PDF to Highlight",
+            )
+            if files and files[0].path:
+                state["pdf_path"] = clean_path(files[0].path)
+                selected_pdf_text.value = f"Selected: {files[0].name} ({state['pdf_path']})"
+                selected_pdf_text.color = ft.Colors.ON_SURFACE
+                page.update()
+        except Exception as ex:
+            run_status_text.value = f"File dialog error: {ex}"
+            run_status_text.color = ft.Colors.RED_700
             page.update()
 
     select_pdf_btn = ft.Button(
@@ -303,15 +314,22 @@ def main(page: ft.Page):
     async def on_save_pdf(e):
         if not state["output_pdf_path"] or not os.path.exists(state["output_pdf_path"]):
             return
-        save_path = await save_picker.save_file(
-            dialog_title="Save Highlighted PDF",
-            file_name=f"highlighted_{Path(state['pdf_path']).name}" if state["pdf_path"] else "highlighted.pdf",
-            allowed_extensions=["pdf"],
-        )
-        if save_path:
-            shutil.copyfile(state["output_pdf_path"], save_path)
-            run_status_text.value = f"Saved highlighted PDF to: {save_path}"
-            run_status_text.color = ft.Colors.GREEN_700
+        try:
+            save_path = await save_picker.save_file(
+                dialog_title="Save Highlighted PDF",
+                file_name=f"highlighted_{Path(state['pdf_path']).name}" if state["pdf_path"] else "highlighted.pdf",
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["pdf"],
+            )
+            if save_path:
+                target_path = clean_path(save_path)
+                shutil.copyfile(state["output_pdf_path"], target_path)
+                run_status_text.value = f"Saved highlighted PDF to: {target_path}"
+                run_status_text.color = ft.Colors.GREEN_700
+                page.update()
+        except Exception as ex:
+            run_status_text.value = f"File dialog error: {ex}"
+            run_status_text.color = ft.Colors.RED_700
             page.update()
 
     save_pdf_btn = ft.Button(
@@ -385,30 +403,29 @@ def main(page: ft.Page):
 
         def worker():
             try:
-                doc = fitz.open(state["pdf_path"])
-                metadata = extract_newsbank_metadata(doc)
+                with fitz.open(state["pdf_path"]) as doc:
+                    metadata = extract_newsbank_metadata(doc)
 
-                def on_prog(frac):
-                    run_progress.value = frac
-                    page.update()
+                    def on_prog(frac):
+                        run_progress.value = frac
+                        page.update()
 
-                highlight_pdf_entities(
-                    doc,
-                    state["nlp"],
-                    state["rules"],
-                    progress_callback=on_prog,
-                )
+                    highlight_pdf_entities(
+                        doc,
+                        state["nlp"],
+                        state["rules"],
+                        progress_callback=on_prog,
+                    )
 
-                out_dir = Path(tempfile.gettempdir()) / "mmiwg_highlighter_cache"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                out_path = out_dir / f"highlighted_{int(time.time())}_{Path(state['pdf_path']).name}"
-                doc.save(str(out_path))
+                    out_dir = Path(tempfile.gettempdir()) / "mmiwg_highlighter_cache"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    out_path = out_dir / f"highlighted_{int(time.time())}_{Path(state['pdf_path']).name}"
+                    doc.save(str(out_path))
 
-                rendered_pages = []
-                for p in doc:
-                    pix = p.get_pixmap(dpi=150)
-                    rendered_pages.append(pix.tobytes("png"))
-                doc.close()
+                    rendered_pages = []
+                    for p in doc:
+                        pix = p.get_pixmap(dpi=150)
+                        rendered_pages.append(pix.tobytes("png"))
 
                 state["output_pdf_path"] = str(out_path)
                 state["preview_pages"] = rendered_pages
@@ -529,4 +546,5 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
+    prepare_macos_runtime()
     ft.run(main)

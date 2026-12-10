@@ -16,6 +16,28 @@ import threading
 import flet as ft
 
 try:
+    from core.macos_runtime import prepare_macos_runtime
+except ImportError:
+    def prepare_macos_runtime() -> None:
+        return None
+
+try:
+    from core.pdf_utils import clean_path
+except ImportError:
+    def clean_path(raw_path: str) -> str:
+        """Clean quotes, whitespace, tilde, and PowerShell `&` prefixes from pasted file paths."""
+        if not raw_path:
+            return ""
+        p = raw_path.strip()
+        if p.startswith("&"):
+            p = p[1:].strip()
+        while len(p) >= 2 and ((p[0] == '"' and p[-1] == '"') or (p[0] == "'" and p[-1] == "'")):
+            p = p[1:-1].strip()
+        if not p:
+            return ""
+        return os.path.normpath(os.path.expanduser(p))
+
+try:
     from apps.ocr_desktop.ocr_engine import (
         ENGINE_MODES,
         check_system_deps,
@@ -98,16 +120,22 @@ def main(page: ft.Page):
     output_picker = ft.FilePicker()
 
     async def on_browse_input(e):
-        path = await input_picker.get_directory_path(dialog_title="Select Input Folder (Folder A)")
-        if path:
-            input_dir_tf.value = path
-            page.update()
+        try:
+            path = await input_picker.get_directory_path(dialog_title="Select Input Folder (Folder A)")
+            if path:
+                input_dir_tf.value = clean_path(path)
+                page.update()
+        except Exception as ex:
+            append_log(f"[ERROR] File dialog error: {ex}")
 
     async def on_browse_output(e):
-        path = await output_picker.get_directory_path(dialog_title="Select Output Folder (Folder B)")
-        if path:
-            output_dir_tf.value = path
-            page.update()
+        try:
+            path = await output_picker.get_directory_path(dialog_title="Select Output Folder (Folder B)")
+            if path:
+                output_dir_tf.value = clean_path(path)
+                page.update()
+        except Exception as ex:
+            append_log(f"[ERROR] File dialog error: {ex}")
 
     browse_input_btn = ft.OutlinedButton(
         content="Browse",
@@ -217,8 +245,10 @@ def main(page: ft.Page):
     stop_btn.on_click = on_stop_click
 
     def on_start_click(e):
-        src_dir = (input_dir_tf.value or "").strip().strip('"').strip("'")
-        dst_dir = (output_dir_tf.value or "").strip().strip('"').strip("'")
+        src_dir = clean_path(input_dir_tf.value or "")
+        dst_dir = clean_path(output_dir_tf.value or "")
+        input_dir_tf.value = src_dir
+        output_dir_tf.value = dst_dir
 
         if not src_dir or not os.path.isdir(src_dir):
             append_log("[ERROR] Please select a valid Input Folder (Folder A).")
@@ -420,4 +450,5 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
+    prepare_macos_runtime()
     ft.run(main)

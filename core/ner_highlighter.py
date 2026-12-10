@@ -19,17 +19,37 @@ def highlight_pdf_entities(doc, nlp, rules, progress_callback=None):
     for i, page in enumerate(doc):
         text = page.get_text()
         spacy_doc = nlp(text)
+        seen_entities: set[tuple[str, str]] = set()
+        seen_rects: set[tuple[float, float, float, float, str]] = set()
         for ent in spacy_doc.ents:
             for rule in rules:
                 label = rule.get("label", "").strip()
                 if not label:
                     continue
-                if ent.label_ == label.upper():
+                target_label = label.upper()
+                if ent.label_ == target_label:
+                    ent_text = ent.text.strip()
+                    if not ent_text:
+                        break
+                    ent_key = (target_label, ent_text)
+                    if ent_key in seen_entities:
+                        break
+                    seen_entities.add(ent_key)
                     try:
                         color = parse_rgb_color(rule["color"])
-                        insts = page.search_for(ent.text, quads=False)
+                        insts = page.search_for(ent_text, quads=False)
                         for inst in insts:
-                            if page.get_textbox(inst).strip() == ent.text:
+                            if page.get_textbox(inst).strip() == ent_text:
+                                rect_key = (
+                                    round(float(inst.x0), 2),
+                                    round(float(inst.y0), 2),
+                                    round(float(inst.x1), 2),
+                                    round(float(inst.y1), 2),
+                                    target_label,
+                                )
+                                if rect_key in seen_rects:
+                                    continue
+                                seen_rects.add(rect_key)
                                 annot = page.add_highlight_annot(inst)
                                 annot.set_colors(stroke=color)
                                 annot.update()
