@@ -68,19 +68,21 @@ jobs:
           esac
 
           if [ "$app" = "drive_downloader" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
               --add-data "core;core" \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               -y
           elif [ "$app" = "batch_coder" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
               --add-data "core;core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.schema_coder \
               --hidden-import core.llm_client \
               --hidden-import core.article_splitter \
@@ -90,12 +92,13 @@ jobs:
               --hidden-import google.genai.types \
               -y
           elif [ "$app" = "single_coder_desktop" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
               --add-data "core;core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.llm_client \
               --hidden-import requests \
               --hidden-import google.genai \
@@ -104,7 +107,7 @@ jobs:
           elif [ "$app" = "highlighter_desktop" ]; then
             SPACY_DIR=$(python -c "import spacy, os; print(os.path.dirname(spacy.__file__))")
             THINC_DIR=$(python -c "import thinc, os; print(os.path.dirname(thinc.__file__))")
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
               --add-data "core;core" \
@@ -112,17 +115,22 @@ jobs:
               --add-data "$SPACY_DIR;spacy" \
               --add-data "$THINC_DIR;thinc" \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.ner_highlighter \
+              --hidden-import requests \
               --hidden-import spacy.lang.en \
               --hidden-import thinc.backends.numpy_ops \
               -y
           elif [ "$app" = "ocr_desktop" ]; then
             RAPIDOCR_DIR=$(python -c "import rapidocr_onnxruntime, os; print(os.path.dirname(rapidocr_onnxruntime.__file__))")
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
+              --add-data "core;core" \
               --add-data "apps/ocr_desktop/ocr_engine.py;." \
               --add-data "$RAPIDOCR_DIR;rapidocr_onnxruntime" \
+              --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import rapidocr_onnxruntime \
               --hidden-import onnxruntime \
               -y
@@ -160,7 +168,8 @@ jobs:
         shell: bash
         run: |
           app="${{ matrix.app }}"
-          icon_path="assets/icons/$app.ico"
+          icon_path="assets/icons/$app.png"
+          bundle_id="org.mmiwg.${app//_/-}"
           case "$app" in
             drive_downloader)     app_name="DriveDownloader" ;;
             batch_coder)          app_name="BatchCoder" ;;
@@ -170,19 +179,25 @@ jobs:
           esac
 
           if [ "$app" = "drive_downloader" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$app_name" \
+              --product-name "$app_name" \
+              --bundle-id "$bundle_id" \
               --icon "$icon_path" \
               --add-data "core:core" \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               -y
           elif [ "$app" = "batch_coder" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$app_name" \
+              --product-name "$app_name" \
+              --bundle-id "$bundle_id" \
               --icon "$icon_path" \
               --add-data "core:core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.schema_coder \
               --hidden-import core.llm_client \
               --hidden-import core.article_splitter \
@@ -192,12 +207,15 @@ jobs:
               --hidden-import google.genai.types \
               -y
           elif [ "$app" = "single_coder_desktop" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$app_name" \
+              --product-name "$app_name" \
+              --bundle-id "$bundle_id" \
               --icon "$icon_path" \
               --add-data "core:core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.llm_client \
               --hidden-import requests \
               --hidden-import google.genai \
@@ -206,28 +224,88 @@ jobs:
           elif [ "$app" = "highlighter_desktop" ]; then
             SPACY_DIR=$(python -c "import spacy, os; print(os.path.dirname(spacy.__file__))")
             THINC_DIR=$(python -c "import thinc, os; print(os.path.dirname(thinc.__file__))")
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$app_name" \
+              --product-name "$app_name" \
+              --bundle-id "$bundle_id" \
               --icon "$icon_path" \
               --add-data "core:core" \
               --add-data "apps/highlighter_desktop/model_manager.py:." \
               --add-data "$SPACY_DIR:spacy" \
               --add-data "$THINC_DIR:thinc" \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.ner_highlighter \
+              --hidden-import requests \
               --hidden-import spacy.lang.en \
               --hidden-import thinc.backends.numpy_ops \
               -y
           elif [ "$app" = "ocr_desktop" ]; then
             RAPIDOCR_DIR=$(python -c "import rapidocr_onnxruntime, os; print(os.path.dirname(rapidocr_onnxruntime.__file__))")
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$app_name" \
+              --product-name "$app_name" \
+              --bundle-id "$bundle_id" \
               --icon "$icon_path" \
+              --add-data "core:core" \
               --add-data "apps/ocr_desktop/ocr_engine.py:." \
               --add-data "$RAPIDOCR_DIR:rapidocr_onnxruntime" \
+              --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import rapidocr_onnxruntime \
               --hidden-import onnxruntime \
               -y
+          fi
+
+      - name: Verify macOS Entitlements & Signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          client_tar=$(find build/.flet-client -maxdepth 1 -name '*.tar.gz' | head -n 1)
+          if [ -z "$client_tar" ]; then
+            echo "No Flet client archive found under build/.flet-client"
+            exit 1
+          fi
+          tar -xzf "$client_tar" -C "$tmp_dir"
+          inner_app=$(find "$tmp_dir" -maxdepth 2 -name '*.app' -type d | head -n 1)
+          if [ -z "$inner_app" ]; then
+            echo "No .app bundle found inside $client_tar"
+            exit 1
+          fi
+
+          verify_bundle() {
+            local bundle="$1"
+            echo "Verifying $bundle ..."
+            codesign --verify --deep --strict "$bundle"
+            python - "$bundle" <<'PY'
+          import plistlib, subprocess, sys
+          bundle = sys.argv[1]
+          out = subprocess.check_output(["codesign", "-d", "--entitlements", ":-", bundle])
+          idx = out.find(b"<?xml")
+          assert idx != -1, f"Missing XML entitlements on {bundle}"
+          pl = plistlib.loads(out[idx:])
+          assert pl.get("com.apple.security.files.user-selected.read-write") is True, (
+              f"Missing user-selected.read-write entitlement on {bundle}: {pl}"
+          )
+          print(f"OK: {bundle} has user-selected.read-write=True")
+          PY
+          }
+
+          verify_bundle "$inner_app"
+
+          found_outer=0
+          for outer_app in dist/*.app; do
+            if [ -d "$outer_app" ]; then
+              found_outer=1
+              verify_bundle "$outer_app"
+            fi
+          done
+          if [ "$found_outer" -eq 0 ]; then
+            echo "No outer .app bundle found in dist/"
+            exit 1
           fi
 
       - name: Upload macOS Artifact
@@ -272,19 +350,21 @@ jobs:
           esac
 
           if [ "$app" = "drive_downloader" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
               --add-data "core:core" \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               -y
           elif [ "$app" = "batch_coder" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
               --add-data "core:core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.schema_coder \
               --hidden-import core.llm_client \
               --hidden-import core.article_splitter \
@@ -294,12 +374,13 @@ jobs:
               --hidden-import google.genai.types \
               -y
           elif [ "$app" = "single_coder_desktop" ]; then
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
               --add-data "core:core" \
               --hidden-import core.prompts \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.llm_client \
               --hidden-import requests \
               --hidden-import google.genai \
@@ -308,7 +389,7 @@ jobs:
           elif [ "$app" = "highlighter_desktop" ]; then
             SPACY_DIR=$(python -c "import spacy, os; print(os.path.dirname(spacy.__file__))")
             THINC_DIR=$(python -c "import thinc, os; print(os.path.dirname(thinc.__file__))")
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
               --add-data "core:core" \
@@ -316,17 +397,22 @@ jobs:
               --add-data "$SPACY_DIR:spacy" \
               --add-data "$THINC_DIR:thinc" \
               --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import core.ner_highlighter \
+              --hidden-import requests \
               --hidden-import spacy.lang.en \
               --hidden-import thinc.backends.numpy_ops \
               -y
           elif [ "$app" = "ocr_desktop" ]; then
             RAPIDOCR_DIR=$(python -c "import rapidocr_onnxruntime, os; print(os.path.dirname(rapidocr_onnxruntime.__file__))")
-            PYTHONPATH=. flet pack "apps/$app/main.py" \
+            PYTHONPATH=. python scripts/flet_pack.py "apps/$app/main.py" \
               --name "$out_name" \
               --icon "$icon_path" \
+              --add-data "core:core" \
               --add-data "apps/ocr_desktop/ocr_engine.py:." \
               --add-data "$RAPIDOCR_DIR:rapidocr_onnxruntime" \
+              --hidden-import core.pdf_utils \
+              --hidden-import core.macos_runtime \
               --hidden-import rapidocr_onnxruntime \
               --hidden-import onnxruntime \
               -y

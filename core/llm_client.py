@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import re
+from typing import Any
+
 import requests
 from google import genai
 from google.genai import types
@@ -15,7 +19,47 @@ def _normalize_base_url(base_url: str) -> str:
     url = (base_url or DEFAULT_LOCAL_URL).strip().rstrip("/")
     if not url.startswith(("http://", "https://")):
         url = f"http://{url}"
+    if url.lower().endswith("/v1"):
+        url = url[:-3].rstrip("/")
     return url
+
+
+def _scan_last_json_dict(text: str) -> dict[str, Any] | None:
+    """Scan `text` left-to-right and return the last valid top-level JSON object."""
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        brace_idx = text.find("{", pos)
+        if brace_idx == -1:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(text, brace_idx)
+            if isinstance(obj, dict):
+                found.append(obj)
+                pos = end_pos
+            else:
+                pos = brace_idx + 1
+        except json.JSONDecodeError:
+            pos = brace_idx + 1
+    return found[-1] if found else None
+
+
+def extract_last_json_object(raw_text: str) -> dict[str, Any] | None:
+    """Extract the final JSON object from LLM output, ignoring earlier prose braces."""
+    if not raw_text or not raw_text.strip():
+        return None
+
+    fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", raw_text, flags=re.IGNORECASE)
+    for block in reversed(fenced_blocks):
+        parsed = _scan_last_json_dict(block.strip())
+        if parsed is not None:
+            return parsed
+
+    return _scan_last_json_dict(raw_text)
 
 
 def fetch_local_models(base_url: str = DEFAULT_LOCAL_URL, timeout: int = 5) -> list[str]:
@@ -23,13 +67,23 @@ def fetch_local_models(base_url: str = DEFAULT_LOCAL_URL, timeout: int = 5) -> l
     url = _normalize_base_url(base_url)
 
     # 1. Try Ollama native /api/tags
+    ollama_ok = False
     try:
         resp = requests.get(f"{url}/api/tags", timeout=timeout)
         if resp.status_code == 200:
-            data = resp.json()
-            models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
-            if models:
-                return models
+            try:
+                data = resp.json()
+                if isinstance(data, dict) and "models" in data:
+                    ollama_ok = True
+                    models = [
+                        m.get("name", "")
+                        for m in (data.get("models") or [])
+                        if isinstance(m, dict) and m.get("name")
+                    ]
+                    if models:
+                        return models
+            except ValueError:
+                pass
     except requests.RequestException as exc:
         raise ConnectionError(f"Could not connect to local LLM server at {url}: {exc}") from exc
 
@@ -37,10 +91,19 @@ def fetch_local_models(base_url: str = DEFAULT_LOCAL_URL, timeout: int = 5) -> l
     try:
         resp = requests.get(f"{url}/v1/models", timeout=timeout)
         if resp.status_code == 200:
-            data = resp.json()
-            models = [m.get("id", "") for m in data.get("data", []) if m.get("id")]
-            return models
+            try:
+                data = resp.json()
+                models = [
+                    m.get("id", "")
+                    for m in (data.get("data") or [])
+                    if isinstance(m, dict) and m.get("id")
+                ]
+                return models
+            except ValueError:
+                pass
     except requests.RequestException as exc:
+        if ollama_ok:
+            return []
         raise ConnectionError(f"Could not connect to local LLM server at {url}: {exc}") from exc
 
     return []
@@ -65,20 +128,25 @@ def generate_coding_response(
             "options": {"temperature": 0.0},
         }
         resp = requests.post(f"{url}/api/chat", json=ollama_payload, timeout=timeout)
-        if resp.status_code == 404:
+        if resp.status_code in (400, 404, 405, 501):
             # Fallback to OpenAI-compatible /v1/chat/completions (llama.cpp / LM Studio)
             openai_payload = {
                 "model": model_name,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.0,
             }
-            resp = requests.post(f"{url}/v1/chat/completions", json=openai_payload, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json()
-            choices = data.get("choices") or []
-            if choices:
-                return (choices[0].get("message", {}).get("content") or "").strip()
-            return ""
+            fallback_resp = requests.post(
+                f"{url}/v1/chat/completions", json=openai_payload, timeout=timeout
+            )
+            if 200 <= fallback_resp.status_code < 300:
+                data = fallback_resp.json()
+                choices = data.get("choices") or []
+                if choices:
+                    return (choices[0].get("message", {}).get("content") or "").strip()
+                return ""
+            if resp.status_code == 400:
+                resp.raise_for_status()
+            fallback_resp.raise_for_status()
 
         resp.raise_for_status()
         data = resp.json()

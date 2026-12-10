@@ -10,6 +10,8 @@ from typing import Any
 
 import pymupdf as fitz  # PyMuPDF
 
+from core.pdf_utils import read_csv_rows_safe
+
 STANDARD_CSV_HEADER = [
     "Article Title",
     "Author Last Name",
@@ -178,26 +180,21 @@ def extract_deterministic_metadata(text: str, doc_type: str = "") -> dict[str, s
 
 
 def find_csv_header_row(rows: list[list[str]]) -> int:
-    """Return 0-based index of the header row matching Article Title + Author Last Name (default 0)."""
+    """Return 0-based index of the header row matching Article Title or Author Last Name (default 0)."""
     for idx, row in enumerate(rows[:15]):
         if len(row) >= 2:
-            c0 = row[0].strip().lower()
-            c1 = row[1].strip().lower()
-            if c0 in ("article title", "articles title") and "author" in c1:
+            c0 = str(row[0]).lstrip("\ufeff").strip().lower()
+            c1 = str(row[1]).lstrip("\ufeff").strip().lower()
+            if (c0 in ("article title", "articles title") and "author" in c1) or (
+                "author last" in c0 and "author first" in c1
+            ):
                 return idx
     return 0
 
 
 def read_csv_rows(csv_path: str) -> list[list[str]]:
-    """Read CSV rows using utf-8-sig -> utf-8 -> gbk encoding fallback."""
-    for enc in ("utf-8-sig", "utf-8", "gbk"):
-        try:
-            with open(csv_path, mode="r", encoding=enc, newline="") as f:
-                return list(csv.reader(f))
-        except UnicodeDecodeError:
-            continue
-    with open(csv_path, mode="r", encoding="utf-8", errors="ignore", newline="") as f:
-        return list(csv.reader(f))
+    """Read CSV rows using utf-8-sig -> utf-8 -> gbk -> latin-1 encoding fallback."""
+    return read_csv_rows_safe(csv_path)
 
 
 def load_or_init_target_csv(csv_path: str) -> tuple[list[list[str]], int, int]:
