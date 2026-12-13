@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import glob
+import gzip
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -45,6 +48,24 @@ def main() -> None:
             sign_macos_bundle_with_entitlements(app_path, strict=True)
 
         macos_utils.sign_app_bundle = _patched_sign_app_bundle
+        if hasattr(macos_utils, "assemble_app_bundle"):
+            from flet_cli.__pyinstaller.utils import normalize_tar_entry
+
+            def _patched_assemble_app_bundle(app_path: str, tar_path: str) -> None:
+                _patched_sign_app_bundle(app_path)
+                with (
+                    open(tar_path, "wb") as raw,
+                    gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz,
+                    tarfile.open(fileobj=gz, mode="w") as tar,
+                ):
+                    tar.add(
+                        app_path,
+                        arcname=os.path.basename(app_path),
+                        filter=normalize_tar_entry,
+                    )
+                shutil.rmtree(app_path, ignore_errors=True)
+
+            macos_utils.assemble_app_bundle = _patched_assemble_app_bundle
         try:
             import flet_cli.commands.pack as pack_cmd
 

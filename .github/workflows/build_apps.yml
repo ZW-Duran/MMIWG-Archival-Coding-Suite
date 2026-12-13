@@ -280,17 +280,35 @@ jobs:
             local bundle="$1"
             echo "Verifying $bundle ..."
             codesign --verify --deep --strict "$bundle"
-            python - "$bundle" <<'PY'
-          import plistlib, subprocess, sys
+            PYTHONPATH=. python - "$bundle" <<'PY'
+          import pathlib, plistlib, sys
+          from core.macos_runtime import MACOS_PRIVACY_USAGE_DESCRIPTIONS, read_bundle_entitlements
+
           bundle = sys.argv[1]
-          out = subprocess.check_output(["codesign", "-d", "--entitlements", ":-", bundle])
-          idx = out.find(b"<?xml")
-          assert idx != -1, f"Missing XML entitlements on {bundle}"
-          pl = plistlib.loads(out[idx:])
+          pl = read_bundle_entitlements(bundle)
+          assert pl, f"Missing XML entitlements on {bundle}"
           assert pl.get("com.apple.security.files.user-selected.read-write") is True, (
               f"Missing user-selected.read-write entitlement on {bundle}: {pl}"
           )
-          print(f"OK: {bundle} has user-selected.read-write=True")
+          assert pl.get("com.apple.security.app-sandbox") is False, (
+              f"Expected app-sandbox=False on {bundle}: {pl}"
+          )
+          assert pl.get("com.apple.security.cs.disable-library-validation") is True, (
+              f"Missing disable-library-validation entitlement on {bundle}: {pl}"
+          )
+
+          info_plist = pathlib.Path(bundle) / "Contents" / "Info.plist"
+          with open(info_plist, "rb") as fp:
+              info = plistlib.load(fp)
+          for key in (
+              "NSDesktopFolderUsageDescription",
+              "NSDocumentsFolderUsageDescription",
+              "NSDownloadsFolderUsageDescription",
+              "NSRemovableVolumesUsageDescription",
+          ):
+              assert info.get(key), f"Missing {key} in {info_plist} (expected {MACOS_PRIVACY_USAGE_DESCRIPTIONS[key]!r})"
+
+          print(f"OK: {bundle} has required entitlements and TCC Info.plist keys")
           PY
           }
 

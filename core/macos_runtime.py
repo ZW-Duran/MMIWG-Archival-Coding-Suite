@@ -15,6 +15,7 @@ DEFAULT_MACOS_ENTITLEMENTS: dict[str, Any] = {
     "com.apple.security.app-sandbox": False,
     "com.apple.security.cs.allow-jit": True,
     "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    "com.apple.security.cs.disable-library-validation": True,
     "com.apple.security.network.client": True,
     "com.apple.security.network.server": True,
     "com.apple.security.device.audio-input": True,
@@ -27,32 +28,81 @@ _REQUIRED_ENTITLEMENT_OVERRIDES: dict[str, Any] = {
     "com.apple.security.app-sandbox": False,
     "com.apple.security.cs.allow-jit": True,
     "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    "com.apple.security.cs.disable-library-validation": True,
     "com.apple.security.network.client": True,
     "com.apple.security.network.server": True,
     "com.apple.security.files.user-selected.read-only": True,
     "com.apple.security.files.user-selected.read-write": True,
 }
 
+MACOS_PRIVACY_USAGE_DESCRIPTIONS: dict[str, str] = {
+    "NSDesktopFolderUsageDescription": (
+        "This app needs access to your Desktop folder to read and save research files."
+    ),
+    "NSDocumentsFolderUsageDescription": (
+        "This app needs access to your Documents folder to read and save research files."
+    ),
+    "NSDownloadsFolderUsageDescription": (
+        "This app needs access to your Downloads folder to read downloaded archival PDFs and CSVs."
+    ),
+    "NSRemovableVolumesUsageDescription": (
+        "This app needs access to removable drives to read and save research files."
+    ),
+    "NSNetworkVolumesUsageDescription": (
+        "This app needs access to network volumes to read and save research files."
+    ),
+}
+
+
+def ensure_macos_privacy_plist_keys(app_path: str) -> None:
+    """Ensure TCC folder-access usage descriptions exist in <app>/Contents/Info.plist."""
+    if not app_path:
+        return
+    plist_path = Path(app_path) / "Contents" / "Info.plist"
+    if not plist_path.is_file():
+        return
+    try:
+        with open(plist_path, "rb") as fp:
+            pl = plistlib.load(fp)
+        if not isinstance(pl, dict):
+            return
+        changed = False
+        for key, desc in MACOS_PRIVACY_USAGE_DESCRIPTIONS.items():
+            if not pl.get(key):
+                pl[key] = desc
+                changed = True
+        if changed:
+            with open(plist_path, "wb") as fp:
+                plistlib.dump(pl, fp)
+    except Exception:
+        pass
+
 
 def read_bundle_entitlements(app_path: str) -> dict[str, Any]:
     """Read embedded entitlements plist from a macOS .app bundle using codesign."""
     if not app_path:
         return {}
-    try:
-        proc = subprocess.run(
-            ["codesign", "-d", "--entitlements", ":-", str(app_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        stdout = proc.stdout or b""
-        idx = stdout.find(b"<?xml")
-        if idx == -1:
-            return {}
-        parsed = plistlib.loads(stdout[idx:])
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+    for cmd in (
+        ["codesign", "-d", "--entitlements", "-", "--xml", str(app_path)],
+        ["codesign", "-d", "--entitlements", "-", str(app_path)],
+    ):
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            stdout = proc.stdout or b""
+            idx = stdout.find(b"<?xml")
+            if idx == -1:
+                continue
+            parsed = plistlib.loads(stdout[idx:])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return {}
 
 
 def has_file_picker_entitlement(app_path: str) -> bool:
@@ -64,6 +114,7 @@ def has_file_picker_entitlement(app_path: str) -> bool:
 def sign_macos_bundle_with_entitlements(app_path: str, strict: bool = True) -> bool:
     """Ad-hoc sign a macOS .app bundle while preserving/applying required entitlements."""
     app_str = str(app_path)
+    ensure_macos_privacy_plist_keys(app_str)
     merged: dict[str, Any] = dict(DEFAULT_MACOS_ENTITLEMENTS)
     existing = read_bundle_entitlements(app_str)
     if existing:
@@ -170,7 +221,7 @@ def ensure_macos_bundle_entitlements(app_path: str) -> None:
 
 
 def ensure_writable_macos_cwd() -> None:
-    """Switch away from read-only Finder launch CWD ('/') to ~/Documents or ~ on macOS."""
+    """Switch away from read-only Finder launch CWD ('/') to ~ or ~/Documents on macOS."""
     if sys.platform != "darwin":
         return
     try:
@@ -181,7 +232,7 @@ def ensure_writable_macos_cwd() -> None:
     if cwd == "/" or not os.access(cwd, os.W_OK):
         home = Path.home()
         docs = home / "Documents"
-        for candidate in (docs, home):
+        for candidate in (home, docs):
             try:
                 if candidate.is_dir() and os.access(candidate, os.W_OK):
                     os.chdir(candidate)
