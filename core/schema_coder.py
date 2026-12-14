@@ -9,7 +9,7 @@ from typing import Any
 
 import yaml
 
-from core.pdf_utils import read_source_file_content
+from core.pdf_utils import clean_path
 
 
 def col_to_index(col_spec: str | int) -> int:
@@ -89,13 +89,14 @@ def _normalize_mappings(raw_mappings: Any) -> list[dict[str, Any]]:
 
 def load_coding_schema(schema_path: str) -> dict[str, Any]:
     """Load and validate a .json, .yaml, or .yml batch coding schema file."""
-    path = Path(schema_path)
+    path = Path(clean_path(schema_path))
     if not path.is_file():
         raise FileNotFoundError(f"Schema file not found: {schema_path}")
 
-    raw_text = read_source_file_content(str(path))
-    if not raw_text.strip():
-        raw_text = path.read_text(encoding="utf-8")
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
 
     ext = path.suffix.lower()
     if ext == ".json":
@@ -114,12 +115,12 @@ def load_coding_schema(schema_path: str) -> dict[str, Any]:
     prompt_text = ""
     prompt_source = None
     if data.get("prompt_file"):
-        p_file = Path(str(data["prompt_file"]))
+        p_file = Path(clean_path(str(data["prompt_file"])))
         if not p_file.is_absolute():
             p_file = (path.parent / p_file).resolve()
         if not p_file.is_file():
             raise FileNotFoundError(f"Referenced prompt_file not found: {p_file}")
-        prompt_text = p_file.read_text(encoding="utf-8", errors="replace").strip()
+        prompt_text = p_file.read_text(encoding="utf-8-sig", errors="replace").strip()
         prompt_source = p_file.name
     elif data.get("prompt"):
         prompt_text = str(data["prompt"]).strip()

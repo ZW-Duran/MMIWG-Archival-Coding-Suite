@@ -81,6 +81,24 @@ def col_to_index(col_str: str) -> int:
     return idx - 1
 
 
+def _extract_drive_confirm_params(html_text: str, file_id: str) -> dict[str, str]:
+    """Extract hidden confirmation tokens (uuid, confirm, at) from Drive virus-scan HTML."""
+    params = {"id": file_id, "export": "download", "confirm": "t"}
+    for field in ("confirm", "uuid", "at"):
+        m = re.search(
+            rf'<input[^>]*\bname=["\']{field}["\'][^>]*\bvalue=["\']([^"\']+)["\']',
+            html_text,
+            re.I,
+        ) or re.search(
+            rf'<input[^>]*\bvalue=["\']([^"\']+)["\'][^>]*\bname=["\']{field}["\']',
+            html_text,
+            re.I,
+        )
+        if m and m.group(1).strip():
+            params[field] = m.group(1).strip()
+    return params
+
+
 def download_file_from_google_drive(drive_url: str, save_path: str):
     match = re.search(r"/d/([a-zA-Z0-9_-]+)", drive_url or "") or re.search(
         r"[?&]id=([a-zA-Z0-9_-]+)", drive_url or ""
@@ -90,15 +108,25 @@ def download_file_from_google_drive(drive_url: str, save_path: str):
 
     file_id = match.group(1)
     primary_url = f"https://docs.google.com/uc?export=download&id={file_id}"
-    confirm_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    confirm_url = "https://drive.usercontent.google.com/download"
     part_path = f"{save_path}.part"
 
     session = requests.Session()
     try:
         r = session.get(primary_url, headers=HEADERS, stream=True, timeout=30)
         if r.status_code == 200 and "text/html" in (r.headers.get("Content-Type", "") or "").lower():
+            html_chunks = []
+            total_read = 0
+            for chunk in r.iter_content(chunk_size=16384):
+                if chunk:
+                    html_chunks.append(chunk)
+                    total_read += len(chunk)
+                    if total_read >= 262144:
+                        break
+            html_text = b"".join(html_chunks).decode("utf-8", errors="ignore")
             r.close()
-            r = session.get(confirm_url, headers=HEADERS, stream=True, timeout=30)
+            params = _extract_drive_confirm_params(html_text, file_id)
+            r = session.get(confirm_url, params=params, headers=HEADERS, stream=True, timeout=30)
 
         try:
             if r.status_code == 200:

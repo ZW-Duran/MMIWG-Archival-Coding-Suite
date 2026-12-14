@@ -320,10 +320,12 @@ def main(page: ft.Page):
                 file_name=f"highlighted_{Path(state['pdf_path']).name}" if state["pdf_path"] else "highlighted.pdf",
                 file_type=ft.FilePickerFileType.CUSTOM,
                 allowed_extensions=["pdf"],
+                src_bytes=Path(state["output_pdf_path"]).read_bytes(),
             )
             if save_path:
                 target_path = clean_path(save_path)
-                shutil.copyfile(state["output_pdf_path"], target_path)
+                if os.path.abspath(state["output_pdf_path"]) != os.path.abspath(target_path):
+                    shutil.copyfile(state["output_pdf_path"], target_path)
                 run_status_text.value = f"Saved highlighted PDF to: {target_path}"
                 run_status_text.color = ft.Colors.GREEN_700
                 page.update()
