@@ -9,8 +9,8 @@
 | Field | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `name` | No | Filename stem | Human-readable name displayed in the UI and batch logs. |
-| `model` | No | Current UI selection | Optional Gemini/Gemma model ID (e.g., `"gemma-4-31b-it"`). Automatically selects/adds this model in the UI when loaded. |
-| `prompt_file` | Conditional* | — | Path to an external `.txt` prompt file. Relative paths are resolved relative to the schema file's directory. |
+| `model` | No | Current UI selection | Optional Gemini/Gemma model ID (e.g., `"gemma-4-31b-it"`) or Local LLM model name. Automatically selects/adds this model in the UI when loaded. |
+| `prompt_file` | Conditional* | — | Path to an external `.txt` prompt file (UTF-8 / UTF-8 BOM and `~` supported). Relative paths are resolved relative to the schema file's directory. |
 | `prompt` | Conditional* | — | Inline system prompt string (used if `prompt_file` is omitted). |
 | `presence_column` | No | `"E"` | Excel/Sheets column letter that must be non-empty for a row to be processed. Set to `null` or `""` to process all non-header rows. |
 | `skip_if_filled_column` | No | First mapped column | Column letter checked to skip already-coded rows (resume mode). Set to `null` or `""` to re-code all eligible rows. |

@@ -1,4 +1,4 @@
-# End-User Guide — MMIWG Archival Reading & Coding Suite (v1.0.0)
+# End-User Guide — MMIWG Archival Reading & Coding Suite
 
 Welcome! This guide is written for non-technical researchers, student assistants, and policy analysts who want to **use the desktop or web applications directly**—no programming experience or terminal commands required.
 
@@ -13,8 +13,8 @@ Welcome! This guide is written for non-technical researchers, student assistants
 | :--- | :--- | :--- | :---: |
 | **Download approved PDFs from a Google Sheet CSV** | **Drive Downloader** (`apps/drive_downloader`) | Desktop App | No |
 | **Convert scanned PDFs in Folder A to searchable OCR PDFs in Folder B** | **Batch OCR Processor** (`apps/ocr_desktop`) | Desktop App | No |
-| **Code hundreds of articles automatically into a CSV** | **Batch Coder** (`apps/batch_coder`) | Desktop App | Yes (Gemini) |
-| **Code 1 article at a time with verbatim evidence verification & JSON output** | **Single Coder** (`apps/single_coder_desktop`) | Desktop App | Yes (Gemini) |
+| **Split multi-document PDFs (Cols `A–N`) or code hundreds of articles into CSV** | **Batch Coder** (`apps/batch_coder`) | Desktop App | Yes (Gemini or Local LLM) |
+| **Code 1 article at a time (`Part 1–4` or `Articles (A-N)`) with evidence check** | **Single Coder** (`apps/single_coder_desktop`) | Desktop App | Yes (Gemini or Local LLM) |
 | **Highlight people/locations in a PDF (no Python needed)** | **Semantic Highlighter Desktop** (`apps/highlighter_desktop`) | Desktop App | No |
 | **Highlight PDFs using `en_core_web_trf` (full repo required)** | **Semantic Highlighter Web** (`apps/reader_web`) | Browser GUI | No |
 
@@ -23,9 +23,9 @@ Welcome! This guide is written for non-technical researchers, student assistants
 ## 2. Desktop Apps Setup (Windows, macOS & Linux / Chromebook)
 
 ### Downloading Pre-built Apps
-Download the executable for your operating system from the repository's **Releases** tab:
+Download the executable for your operating system from the repository's **Releases** tab (or GitHub Actions build artifacts):
 * **Windows**: Download `DriveDownloader-Windows.exe`, `OCRProcessor-Windows.exe`, `BatchCoder-Windows.exe`, `SingleCoder-Windows.exe`, or `Highlighter-Windows.exe`. Double-click to run.
-* **macOS**: Download `DriveDownloader-macOS.zip`, `OCRProcessor-macOS.zip`, `BatchCoder-macOS.zip`, `SingleCoder-macOS.zip`, or `Highlighter-macOS.zip`. Double-click to unzip, then drag the `.app` to your Applications folder.
+* **macOS**: Download `DriveDownloader-macOS.zip`, `OCRProcessor-macOS.zip`, `BatchCoder-macOS.zip`, `SingleCoder-macOS.zip`, or `Highlighter-macOS.zip`. Double-click to unzip `<AppName>.app`, then drag it to your **Applications** folder. *(When you first open a folder via the file picker, click **Allow** if macOS prompts for Desktop, Documents, or Downloads folder access.)*
 * **Linux (Ubuntu / Debian / Chromebook Crostini x86_64)**: Download `DriveDownloader-Linux`, `OCRProcessor-Linux`, `BatchCoder-Linux`, `SingleCoder-Linux`, or `Highlighter-Linux`. Make the file executable and run it:
   ```bash
   chmod +x *-Linux
@@ -44,11 +44,14 @@ Because these open-source tools are built for academic research without a paid A
   * **macOS 15 (Sequoia) and newer**: Click **Done** on the popup, then open **System Settings → Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway** (enter your Mac password if prompted).
   * **macOS 14 (Sonoma) and earlier**: Hold the **Control key** and click the `.app` icon (or right-click), select **Open** from the menu, then click **Open** in the confirmation dialog.
 
-### Getting a Google Gemini API Key
-For the coding tools, you will need a Google Gemini API key:
-1. Open [Google AI Studio](https://aistudio.google.com/) in your browser and sign in with any Google account.
-2. Click **Get API key** → **Create API key**.
-3. Copy the key string and keep it safe. In both `BatchCoder` and `SingleCoder`, you can optionally enter **two keys** (Key 1 and Key 2) to alternate requests across odd/even rows, doubling your speed and preventing rate-limit pauses.
+### Getting a Google Gemini API Key (or Using a Local LLM)
+For the coding tools (`BatchCoder` and `SingleCoder`), you can choose between two backends:
+* **Gemini Cloud API (Recommended for Speed & Accuracy)**:
+  1. Open [Google AI Studio](https://aistudio.google.com/) in your browser and sign in with any Google account.
+  2. Click **Get API key** → **Create API key**.
+  3. Copy the key string and keep it safe. In both `BatchCoder` and `SingleCoder`, you can optionally enter **two keys** (Key 1 and Key 2) to alternate requests across odd/even rows, doubling your throughput and reducing rate-limit pauses.
+* **Local LLM (`Ollama / llama.cpp`, 100% Offline & Free)**:
+  If you run [Ollama](https://ollama.com/), `llama.cpp`, or LM Studio on your own machine, switch **LLM Backend** to **Local LLM (Ollama / llama.cpp)**, leave or enter your server URL (default `http://localhost:11434`), and click **Detect Local Models** — no API key required.
 
 ---
 
@@ -59,7 +62,8 @@ For the coding tools, you will need a Google Gemini API key:
 **Purpose**: Reads your Google Sheets screening CSV and downloads every approved PDF from its Google Drive link.
 
 #### How It Works (Automatic & Smart)
-* **Automatic Header & Blank Row Skipping**: You do **not** need to count or specify row numbers. The app automatically detects and skips header rows (e.g., containing `"Author Last Name"` or `"Newspaper/Publisher"`) and empty lines.
+* **Automatic Header & Blank Row Skipping**: You do **not** need to count or specify row numbers. The app automatically detects and skips header rows (including UTF-8 BOM exports from Excel/Sheets and both `"Article Title"` or `"Author Last Name"` layouts) and empty lines.
+* **Reliable Google Drive Link Handling**: Supports both `/file/d/...` and `open?id=...` links, automatically handles large-file (>100 MB) Google Drive virus-scan confirmation tokens, rejects HTML login walls (preventing corrupt `.pdf` saves), and downloads atomically via `.part` temporary files.
 * **Smart Filter & Resume Logic**:
   * **To Download**: If the **Check Column** has a mark (e.g., `1`, `x`, `YES`) and the PDF does not exist locally yet, it downloads the file.
   * **Auto-Skip**: If both the Check Column and Link Column are blank, or if the PDF was already downloaded in a previous session, it is safely skipped without re-downloading.
@@ -116,7 +120,7 @@ The downloader automatically names files using **three-digit zero-padded row ind
 Use this when you download multi-article PDF packets (e.g., from Access World News / NewsBank), OCR them via **OCRProcessor**, and want to split, filter for relevance, extract bibliographic columns `A–N`, and save row-numbered PDFs in one pass:
 1. Switch the top selector to **Mode 1: Split & Ingest PDFs (Cols A–N)**.
 2. Click **Pick PDF** (for a single multi-document PDF) or **Pick Folder** (for multiple OCRed PDFs).
-3. Select your **Target CSV Path** (automatically skips spreadsheet header rows and blank trailing rows, appending right after the last filled article) and your **Relevant PDFs Output Folder** (e.g., `./relevant`).
+3. Select your **Target CSV Path** using **Pick CSV** (to append to an existing spreadsheet) or **Pick Folder** (to create a new CSV in that folder; automatically skips header rows and blank trailing rows) and select your **Relevant PDFs Output Folder** (e.g., `./relevant`).
 4. Fill in the required batch metadata shown on your download source:
    * **Newspaper / Publisher (`Col E` *)** and **Type (`Col L` *)** (e.g., `Newspaper`, `Blog`, `Video Transcript`).
    * **News Source (`Col I`)** (defaults to `Access World News`) and optional **Publication Location (`Col G`)** (`City, County, ST` — leave blank if you want the LLM to infer it).
@@ -147,20 +151,21 @@ The matching engine looks for files using the **4-digit (`0008`) or 3-digit (`00
 ##### Step-by-Step (Mode 2)
 1. Switch the top selector to **Mode 2: Code Existing CSV (Part 1–4 / Schema)**.
 2. **File Paths**:
-   * **Input CSV**: Select your source CSV.
-   * **Output CSV**: Select where results will be written (e.g., `list_coded.csv`).
-   * **Source Files Directory**: Select the folder containing your `0008.pdf` / `001.txt` / `001.pdf` files.
+   * **Input CSV**: Click **Browse** to select your source CSV.
+   * **Output CSV**: Click **Pick CSV** to select/resume an existing output CSV safely (without overwriting/truncating), or **Pick Folder** to save a new CSV file inside a chosen folder.
+   * **Source Files Directory**: Click **Browse** to select the folder containing your `0008.pdf` / `001.txt` / `001.pdf` files.
 3. **Coding Configuration**:
+   * **LLM Backend**: Choose **Gemini Cloud API** or **Local LLM (Ollama / llama.cpp)**.
    * **Coding Part (CSV Column Mapping)**: Select one of the four built-in codebook parts (each option displays a full summary of its coded variables):
      * `Part 1` — MMIWG Themes & Framing
      * `Part 2` — Institutional & Legal Actors
      * `Part 3` — Experts & Community Voices
      * `Part 4` — Victims & Suspects Demographics
-   * **Custom Prompt (Optional)**: Click **Load Custom Prompt (.txt)** to override the built-in codebook instructions with your own `.txt` prompt file (click **Use Built-in Part Prompt** to restore). The selected **Coding Part** still determines which CSV columns are checked and backfilled.
+   * **Custom Prompt (Optional)**: Click **Load Custom Prompt (.txt)** to override the built-in codebook instructions with your own `.txt` prompt file (click **Use Built-in Part Prompt** to restore). The selected **Coding Part** still determines which CSV columns are checked and backfilled. *(Tip: Write explicit inclusion/exclusion rules, test on 1–2 articles in `SingleCoder` first, and if you polish your prompt with another AI, verify that its definitions still match your codebook.)*
    * **Custom Coding Schema (`.json` / `.yaml`, Optional)**: Click **Load Coding Schema (.json / .yaml)** to load a reusable config file that binds your own `prompt.txt` and maps JSON output keys directly to any CSV column letters (e.g., `P`, `Q`, `AK`). Click **Use Built-in Part 1–4** to switch back.
-   * **Model**: Leave the recommended default (`gemma-4-31b-it` or `gemini-3.5-flash-lite`).
+   * **Model**: Leave the recommended default (`gemma-4-31b-it` or `gemini-3.5-flash-lite`) for Cloud, or click **Detect Local Models** / enter your Ollama model name (e.g., `llama3.1:8b`) for Local LLM.
    * **Start Row**: Leave as `0` to process all remaining un-coded rows.
-4. **API Keys**: Paste Gemini API Key 1 (and optionally Key 2).
+4. **Credentials / Server**: For Gemini Cloud, paste API Key 1 (and optionally Key 2). For Local LLM, verify your local server URL (default `http://localhost:11434`).
 5. Click **Start Batch Analysis**. *(Tip: Use the moon/sun icon in the top-right corner of any desktop app to switch between Light and Dark mode.)*
 
 #### Auto-Generate a `.json` / `.yaml` Schema with AI (No Manual Coding Needed)
@@ -184,17 +189,17 @@ My JSON keys and target Google Sheet columns:
 
 ### App 4: Single-Article Desktop Coder (`SingleCoder`)
 
-**Purpose**: Ideal for testing prompts, pilot coding, or fast-track coding of individual articles with **built-in verbatim evidence cross-referencing**—all inside a standalone `.exe` / `.app` without spinning up a browser.
+**Purpose**: Ideal for testing prompts, pilot coding, or fast-track coding of individual articles with **built-in verbatim evidence cross-referencing**—all inside a standalone `.exe` / `.app` without spinning up a browser, using either **Gemini Cloud API** or a **Local LLM (`Ollama / llama.cpp`)**.
 
-* **Include Verbatim Evidence for Cross-Referencing (Enabled by default)**: Instructs the model to return the exact supporting sentence from the article alongside every coded variable (`Part 1`–`Part 4`).
+* **Include Verbatim Evidence for Cross-Referencing (Enabled by default)**: Instructs the model to return the exact supporting sentence from the article alongside every coded variable (`Part 1`–`Part 4`). Also supports **`Articles (A-N)`** for single-article relevance screening and bibliographic extraction.
 * **Custom Prompt Support (`.txt`)**: Optionally click **Load Custom Prompt (.txt)** to test your own external prompt file, or click **Use Built-in Part Prompt** to switch back to the canonical Part 1–4 codebook.
 * **Cross-Reference Evidence Verification Table**: Automatically checks whether each quoted sentence appears verbatim in the source article text (`Verified in text` vs. `Quote check / paraphrased`), allowing researchers to double-check AI decisions immediately.
 * **Copy / Save JSON**: Copy the structured JSON output to the clipboard or save it directly as `coding_output.json`.
 
 #### Step-by-Step
 1. Launch **SingleCoder**.
-2. Select your **Coding Part** (`Part 1`–`Part 4`, with full variable summaries shown in the dropdown) and **Model**, and keep **Include Verbatim Evidence for Cross-Referencing** checked (or load an external `.txt` prompt via **Load Custom Prompt (.txt)**).
-3. Paste your Gemini API key (and optionally Key 2 for dual-key alternation).
+2. Choose your **LLM Backend** (`Gemini Cloud API` or `Local LLM (Ollama / llama.cpp)`), select your **Coding Part** (`Part 1`–`Part 4` or `Articles (A-N)`), and pick your **Model** (or click **Detect Local Models** for Ollama/`llama.cpp`). Keep **Include Verbatim Evidence for Cross-Referencing** checked (or load an external `.txt` prompt via **Load Custom Prompt (.txt)**).
+3. For Gemini Cloud, paste your Gemini API key (and optionally Key 2 for dual-key alternation). For Local LLM, verify your local server URL (default `http://localhost:11434`).
 4. Provide the article content:
    * Click **Upload/Select Local PDF File** to extract text directly from a PDF, **or**
    * Paste the article text directly into the text box.
@@ -292,4 +297,10 @@ A: No. For **Highlighter (Desktop)**, the selected `sm`/`md`/`lg` model is downl
 A: `BatchCoder` only processes rows where Column `E` is **non-empty** and the target coding column is **empty**. If Column `E` is blank, or if the target column already has a value (from an earlier run or a skip placeholder), the row is skipped. Clear the target column in your CSV if you want to re-code it.
 
 **Q: Can I use `BatchCoder` with subfolders?**  
-A: Yes! `BatchCoder` recursively searches all subdirectories inside your selected source folder. As long as the filename begins with `001`, `002`, etc., it will locate it regardless of folder depth.
+A: Yes! `BatchCoder` recursively searches all subdirectories inside your selected source folder. As long as the filename begins with `0008`, `001`, `002`, etc., it will locate it regardless of folder depth.
+
+**Q: Can I run `BatchCoder` or `SingleCoder` completely offline without a Gemini API key?**  
+A: Yes! Install [Ollama](https://ollama.com/) (or run `llama.cpp` / LM Studio locally), switch **LLM Backend** to **Local LLM (Ollama / llama.cpp)**, and click **Detect Local Models**. No internet connection or Gemini API key is required.
+
+**Q: What if macOS asks for permission to access Desktop, Documents, or Downloads?**  
+A: Click **Allow** when prompted so the app can read your selected PDFs and save CSVs. If you previously clicked Don't Allow, open **System Settings → Privacy & Security → Files and Folders**, expand the app (`BatchCoder`, `SingleCoder`, `OCRProcessor`, `DriveDownloader`, or `Highlighter`), and toggle folder access on.
