@@ -206,6 +206,9 @@ Platform-specific one-click wrappers are organized under `pipeline/01_scraping/s
 > [!WARNING]
 > **CSV Backups & Rate Limits**: `apps/batch_coder` writes results back to your target CSV file. Always keep a backup of your master spreadsheet before starting a batch run, and monitor your Gemini API quota/rate limits.
 
+> [!IMPORTANT]
+> **Platform Support & Maintenance Scope**: This suite is maintained by a solo developer, with **Windows serving as the primary environment for full end-to-end workflow testing**. Packaged **macOS** and **Linux / Chromebook (`x86_64`)** builds undergo basic smoke checks to verify that the apps launch and load the UI, but they do not receive full pipeline regression testing on every release. Edge-case bugs or full-workflow stability issues on macOS and Linux cannot be completely ruled out—bug reports with logs and platform-specific PRs are always welcome.
+
 > [!NOTE]
 > **System Dependencies for CLI Batch OCR**: `pipeline/02_preprocessing/scripts/ocr_batch.*` and `ocr_and_merge.command` require `ocrmypdf`, `tesseract`, `ghostscript` (`gs`), and `poppler` (`pdfunite`) installed on your system. (For a zero-dependency GUI alternative, use the packaged `OCRProcessor` app from `apps/ocr_desktop`.)
 
