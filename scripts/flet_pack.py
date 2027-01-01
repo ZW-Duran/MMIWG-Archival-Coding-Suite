@@ -39,6 +39,14 @@ def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1] != "pack":
         sys.argv = [sys.argv[0], "pack", *sys.argv[1:]]
 
+    from flet.utils.pip import (
+        ensure_flet_cli_package_installed,
+        ensure_flet_desktop_package_installed,
+    )
+
+    ensure_flet_cli_package_installed()
+    ensure_flet_desktop_package_installed()
+
     if sys.platform == "darwin":
         import flet_cli.__pyinstaller.config as hook_config
         import flet_cli.__pyinstaller.macos_utils as macos_utils
